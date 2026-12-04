@@ -1,4 +1,4 @@
-# Claude Web — 把 Claude Code 搬到浏览器里聊
+# Claude Web
 
 在终端里用 Claude Code，阅读体验差、长回复难翻、代码块看不清。这个工具把同一个 CLI 的对话搬到网页上：
 
