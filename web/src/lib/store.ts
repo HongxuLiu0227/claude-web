@@ -1,0 +1,81 @@
+import { create } from 'zustand';
+import type { BootInfo, Msg, SessionMeta, Status } from './types';
+
+/* localStorage 封装：键统一 cw. 前缀，与老版本一致，用户数据不丢 */
+export const LS = {
+  get<T>(k: string, d: T): T {
+    try {
+      const v = localStorage.getItem('cw.' + k);
+      return v ? (JSON.parse(v) as T) : d;
+    } catch {
+      return d;
+    }
+  },
+  set(k: string, v: unknown) {
+    try {
+      localStorage.setItem('cw.' + k, JSON.stringify(v));
+    } catch { /* ignore */ }
+  },
+};
+
+export interface Settings {
+  model: string;
+  extra: string;
+  defPerm: string;
+}
+
+interface Store {
+  boot: BootInfo | null;
+  chatId: string; // 'n:随机'（新对话）或 's:<sessionId>'（打开的历史会话）
+  cwd: string;
+  sessionId: string | null;
+  status: Status;
+  cost: number;
+  modelId: string; // 服务端实际返回的模型
+  mode: string; // 权限模式
+  settings: Settings;
+  sessions: SessionMeta[];
+  sessionsLoaded: boolean;
+  search: string;
+  messages: Msg[];
+  histSig: string;
+  hint: { text: string; isErr: boolean };
+  sidebarOpen: boolean;
+  newChatOpen: boolean;
+  settingsOpen: boolean;
+  runningInfo: { startedAt: number; thinkingTokens: number } | null;
+}
+
+const defaultSettings: Settings = { model: '', extra: '', defPerm: 'bypassPermissions' };
+
+export const useStore = create<Store>(() => {
+  const settings = LS.get('settings', defaultSettings);
+  return {
+    boot: null,
+    chatId: '',
+    cwd: '',
+    sessionId: null,
+    status: 'idle',
+    cost: 0,
+    modelId: '',
+    mode: settings.defPerm || 'bypassPermissions',
+    settings,
+    sessions: [],
+    sessionsLoaded: false,
+    search: '',
+    messages: [],
+    histSig: '',
+    hint: { text: '', isErr: false },
+    sidebarOpen: false,
+    newChatOpen: false,
+    settingsOpen: false,
+    runningInfo: null,
+  };
+});
+
+export const setState = (p: Partial<Store>) => useStore.setState(p);
+export const getState = () => useStore.getState();
+
+/* Msg.key 自增分配 */
+let keyCounter = 1;
+export const nextKey = () => keyCounter++;

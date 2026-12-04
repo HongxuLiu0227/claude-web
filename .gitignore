@@ -1,0 +1,19 @@
+# 依赖（本项目没有第三方依赖，这两行是为以后预留）
+node_modules/
+
+# 开发脚本产生的东西
+dev/ui*.png
+dev/chrome-profile/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# 千万别把本机 Claude 配置提交上来
+.claude/
+
+# 前端构建产物
+web/dist/

@@ -1,0 +1,41 @@
+'use strict';
+/* 集中配置：启动参数、路径、常量。所有模块共享这一份。 */
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+function parseArgv(list) {
+  const out = {};
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (!a.startsWith('--')) continue;
+    const key = a.replace(/^--/, '');
+    const next = list[i + 1];
+    if (next && !next.startsWith('--')) { out[key] = next; i++; }
+    else out[key] = true;
+  }
+  return out;
+}
+
+const argv = parseArgv(process.argv.slice(2));
+
+const ROOT = path.join(__dirname, '..');
+const WEB_DIST = path.join(ROOT, 'web', 'dist');
+const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+const PROJECTS_DIR = path.join(CLAUDE_HOME, 'projects');
+
+const PORT = Number(argv.port || process.env.PORT || 7788);
+const HOST = '127.0.0.1';
+
+/** 空闲多少分钟后挂起 claude 子进程（下次发消息用 --resume 无痕接回）；0 = 不挂起 */
+const IDLE_TIMEOUT_MIN = argv['idle-timeout'] !== undefined ? Number(argv['idle-timeout']) : 15;
+
+const PERMISSION_MODES = ['bypassPermissions', 'acceptEdits', 'default', 'plan'];
+
+/** 访问令牌：--token 参数 > CLAUDE_WEB_TOKEN 环境变量 > 启动时随机生成 */
+const TOKEN = String(argv.token || process.env.CLAUDE_WEB_TOKEN || crypto.randomBytes(24).toString('base64url'));
+
+module.exports = {
+  argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
+  PORT, HOST, IDLE_TIMEOUT_MIN, PERMISSION_MODES, TOKEN,
+};

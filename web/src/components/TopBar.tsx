@@ -1,0 +1,105 @@
+/* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
+import { Menu, Settings as SettingsIcon } from 'lucide-react';
+import { setState, useStore } from '@/lib/store';
+import { persist, setHint } from '@/lib/sessions';
+import { cn } from '@/lib/utils';
+import {
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from '@/components/ui/select';
+
+const STATUS_TEXT: Record<string, string> = {
+  idle: '空闲',
+  starting: '启动中',
+  running: '生成中',
+  error: '出错',
+};
+
+const MODE_LABEL: Record<string, string> = {
+  bypassPermissions: '全自动',
+  acceptEdits: '自动改文件',
+  default: '默认（受限）',
+  plan: '只读规划',
+};
+
+/* 常量放组件外：zustand selector 必须返回稳定引用，否则每次渲染产生新数组会死循环 */
+const DEFAULT_PERMS = ['bypassPermissions', 'acceptEdits', 'default', 'plan'];
+
+export function TopBar() {
+  const cwd = useStore((s) => s.cwd);
+  const sessionId = useStore((s) => s.sessionId);
+  const modelId = useStore((s) => s.modelId);
+  const specifiedModel = useStore((s) => s.settings.model);
+  const status = useStore((s) => s.status);
+  const cost = useStore((s) => s.cost);
+  const mode = useStore((s) => s.mode);
+  const permModes = useStore((s) => s.boot?.permissionModes ?? DEFAULT_PERMS);
+
+  const busy = status === 'running' || status === 'starting';
+
+  const metaBits = [
+    sessionId ? `会话 ${sessionId.slice(0, 8)}` : '',
+    modelId ? `模型 ${modelId}` : '',
+    specifiedModel ? `指定 ${specifiedModel}` : '',
+  ].filter(Boolean).join(' · ');
+
+  return (
+    <header className="shrink-0 h-14 flex items-center gap-3 px-4 border-b border-border bg-card/60 backdrop-blur">
+      <button
+        type="button"
+        className="md:hidden text-muted-foreground hover:text-foreground"
+        onClick={() => setState({ sidebarOpen: true })}
+        title="会话列表"
+      >
+        <Menu size={18} />
+      </button>
+
+      <div className="flex-1 min-w-0">
+        <div className="font-mono text-xs truncate" title={cwd}>{cwd || '未选择工作目录'}</div>
+        <div className="text-xs text-muted-foreground truncate">{metaBits}</div>
+      </div>
+
+      <div className="flex items-center gap-2 shrink-0">
+        <span className={cn(
+          'text-xs px-2 py-1 rounded-full border',
+          status === 'idle' && 'text-green border-green/30',
+          busy && 'text-primary border-primary/30 animate-pulse',
+          status === 'error' && 'text-destructive border-destructive/30',
+        )}>
+          {STATUS_TEXT[status] || '空闲'}
+        </span>
+        <span className="text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
+          ${(cost || 0).toFixed(4)}
+        </span>
+
+        <Select
+          value={mode}
+          onValueChange={(v) => {
+            setState({ mode: v });
+            persist();
+            setHint('权限模式已切换，下一条消息生效');
+          }}
+        >
+          <SelectTrigger className="h-8 w-[110px] text-xs border-border bg-transparent">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {permModes.map((m) => (
+              <SelectItem key={m} value={m} className="text-xs">
+                {MODE_LABEL[m] || m}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <button
+          type="button"
+          className="text-muted-foreground hover:text-foreground transition-colors"
+          onClick={() => setState({ settingsOpen: true })}
+          title="设置（模型 / 额外参数 / 默认权限）"
+        >
+          <SettingsIcon size={16} />
+        </button>
+      </div>
+    </header>
+  );
+}

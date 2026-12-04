@@ -1,0 +1,386 @@
+/* 单个 chat 的 SSE 事件流 + 流式块组装。移植自旧 app.js 的流式渲染分区。
+ * 要点：
+ *  - text 块 done=false 期间按纯文本渲染（便宜），stop 时才 markdown 重渲染
+ *  - assistant 完整快照（absorb）与流式 delta 并存：按「相同或前缀」合并复用，防止重复
+ *  - parent_tool_use_id 非空的子 agent（Task）消息不进主界面
+ *  - tool_result 按 tool_use_id 回写卡片（toolBlocks 全局索引，跨回合有效）
+ */
+import { api, sseUrl } from './api';
+import { getState, nextKey, setState } from './store';
+import type { Block, Msg } from './types';
+import { persist, scheduleRefreshSessions, setHint } from './sessions';
+
+/* 当前流式回合的元数据（高频变化，不进 store；渲染数据每步 push 一次快照） */
+interface TurnMeta {
+  msgKey: number; // messages 里对应 assistant 条目的 key
+  blocks: Block[]; // 可变工作数组
+  msgId: string | null;
+  msgStartIndex: number;
+  map: Map<number, Block>; // content_block index → block
+  thinkingTokens: number;
+}
+
+let turn: TurnMeta | null = null;
+/* tool_use id → block，跨回合全局有效（对应旧 state.toolBlocks） */
+type ToolBlock = Extract<Block, { type: 'tool_use' }>;
+const toolBlocks = new Map<string, ToolBlock>();
+
+let es: EventSource | null = null;
+let esChatId = '';
+
+export function closeChatSSE() {
+  if (es) {
+    try { es.close(); } catch { /* ignore */ }
+    es = null;
+    esChatId = '';
+  }
+  turn = null;
+  toolBlocks.clear();
+}
+
+/* ---- 渲染推送：把 turn 工作数组快照进 store ---- */
+function push(t: TurnMeta) {
+  setState({
+    messages: getState().messages.map((m) =>
+      m.key === t.msgKey ? { ...m, blocks: [...t.blocks] } : m),
+  });
+}
+
+function ensureTurn(): TurnMeta {
+  if (turn) return turn;
+  const msg: Msg = { key: nextKey(), role: 'assistant', blocks: [] };
+  setState({
+    messages: [...getState().messages, msg],
+    runningInfo: { startedAt: Date.now(), thinkingTokens: 0 },
+  });
+  turn = {
+    msgKey: msg.key,
+    blocks: [],
+    msgId: null,
+    msgStartIndex: 0,
+    map: new Map(),
+    thinkingTokens: 0,
+  };
+  return turn;
+}
+
+function newBlock(t: TurnMeta, index: number, type: string, seed?: Record<string, unknown>): Block {
+  let b: Block;
+  if (type === 'thinking') {
+    b = { type: 'thinking', text: (seed?.thinking as string) || '' };
+  } else if (type === 'tool_use') {
+    b = {
+      type: 'tool_use',
+      id: (seed?.id as string) || null,
+      name: (seed?.name as string) || '',
+      json: '',
+      input: seed?.input,
+    };
+    if (b.id) toolBlocks.set(b.id, b);
+  } else {
+    b = { type: 'text', text: (seed?.text as string) || '', done: false };
+  }
+  t.blocks.push(b);
+  t.map.set(index, b);
+  push(t);
+  return b;
+}
+
+function finalizeBlock(b: Block) {
+  if (b.type === 'text') b.done = true;
+  else if (b.type === 'tool_use') {
+    if (b.json) {
+      try { b.input = JSON.parse(b.json); } catch { b.input = b.json; }
+    }
+  }
+}
+
+/* 完整 assistant message 与流式 delta 并存：相同或前缀匹配就复用已有块 */
+function findOrCreateBlock(t: TurnMeta, type: 'text' | 'thinking', text: string): Block {
+  for (let i = t.msgStartIndex; i < t.blocks.length; i++) {
+    const b = t.blocks[i];
+    if (b.type !== type || (b as { _taken?: boolean })._taken) continue;
+    const bt = b as { text: string };
+    const same = bt.text === text;
+    const prefix = text.startsWith(bt.text) || bt.text.startsWith(text);
+    if (same || prefix) {
+      (b as { _taken?: boolean })._taken = true;
+      return b;
+    }
+  }
+  const b = newBlock(t, t.blocks.length, type, null as unknown as Record<string, unknown>);
+  (b as { _taken?: boolean })._taken = true;
+  return b;
+}
+
+function absorbAssistant(msg: { id?: string; content?: unknown[] }) {
+  const t = ensureTurn();
+  if (t.msgId !== msg.id) {
+    t.msgId = msg.id || null;
+    t.msgStartIndex = t.blocks.length;
+    t.map = new Map();
+  }
+  for (const c of msg.content || []) {
+    if (!c || typeof c !== 'object') continue;
+    const cb = c as Record<string, unknown>;
+    if (cb.type === 'text') {
+      const b = findOrCreateBlock(t, 'text', (cb.text as string) || '');
+      (b as { text: string; done?: boolean }).text = (cb.text as string) || '';
+      (b as { done?: boolean }).done = true;
+    } else if (cb.type === 'thinking') {
+      const b = findOrCreateBlock(t, 'thinking', (cb.thinking as string) || '');
+      (b as { text: string }).text = (cb.thinking as string) || '';
+    } else if (cb.type === 'tool_use') {
+      let b = t.blocks.find(
+        (x) => x.type === 'tool_use' && x.id === cb.id,
+      ) as Extract<Block, { type: 'tool_use' }> | undefined;
+      if (!b) {
+        b = newBlock(t, t.blocks.length, 'tool_use', cb) as Extract<Block, { type: 'tool_use' }>;
+      }
+      b.name = (cb.name as string) || '';
+      b.id = (cb.id as string) || b.id;
+      b.input = cb.input;
+      if (b.id) toolBlocks.set(b.id, b);
+    }
+  }
+  push(t);
+}
+
+function absorbToolResult(msg: { content?: unknown[] }) {
+  if (!Array.isArray(msg.content)) return;
+  let changed = false;
+  for (const c of msg.content) {
+    if (!c || typeof c !== 'object') continue;
+    const cb = c as Record<string, unknown>;
+    if (cb.type !== 'tool_result') continue;
+    const b = toolBlocks.get(cb.tool_use_id as string);
+    if (!b) continue;
+    b.result = contentToText(cb.content);
+    b.isError = !!cb.is_error;
+    changed = true;
+  }
+  if (changed && turn) push(turn);
+}
+
+function contentToText(c: unknown): string {
+  if (c == null) return '';
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c
+      .map((b) => {
+        if (typeof b === 'string') return b;
+        const bb = b as Record<string, unknown>;
+        if (bb && bb.type === 'text') return (bb.text as string) || '';
+        if (bb && bb.type === 'image') return '[图片]';
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return String(c);
+}
+
+function handleStreamEvent(e: Record<string, unknown>) {
+  const t = ensureTurn();
+  if (e.type === 'message_start') {
+    t.msgId = ((e.message as Record<string, unknown>)?.id as string) || null;
+    t.msgStartIndex = t.blocks.length;
+    t.map = new Map();
+    return;
+  }
+  if (e.type === 'content_block_start') {
+    const cb = (e.content_block as Record<string, unknown>) || {};
+    newBlock(t, e.index as number, cb.type as string, cb);
+    return;
+  }
+  if (e.type === 'content_block_delta') {
+    const b = t.map.get(e.index as number);
+    if (!b) return;
+    const d = (e.delta as Record<string, unknown>) || {};
+    if (d.type === 'text_delta' && b.type === 'text') {
+      b.text += (d.text as string) || '';
+    } else if (d.type === 'thinking_delta' && b.type === 'thinking') {
+      b.text += (d.thinking as string) || '';
+    } else if (d.type === 'input_json_delta' && b.type === 'tool_use') {
+      b.json = (b.json || '') + ((d.partial_json as string) || '');
+    }
+    push(t);
+    return;
+  }
+  if (e.type === 'content_block_stop') {
+    const b = t.map.get(e.index as number);
+    if (b) finalizeBlock(b);
+    push(t);
+  }
+}
+
+function appendNotice(text: string, isError = false) {
+  setState({ messages: [...getState().messages, { key: nextKey(), role: 'system', text, isError }] });
+}
+
+function finishTurn(res: Record<string, unknown> | null) {
+  if (turn) {
+    for (const b of turn.blocks) finalizeBlock(b);
+    push(turn);
+    turn = null;
+  }
+  setState({ runningInfo: null, status: 'idle' });
+  if (res) {
+    if (typeof res.total_cost_usd === 'number') setState({ cost: res.total_cost_usd });
+    if (typeof res.session_id === 'string') setState({ sessionId: res.session_id });
+    if (res.is_error) appendNotice('出错了：' + String(res.result || ''), true);
+  }
+  persist();
+  scheduleRefreshSessions();
+}
+
+function handleEvent(d: Record<string, unknown>) {
+  // 子 agent（Task 工具）的消息不进主界面
+  if (d.parent_tool_use_id) return;
+
+  if (d.type === 'system') {
+    if (d.subtype === 'init') {
+      if (typeof d.session_id === 'string') setState({ sessionId: d.session_id });
+      if (typeof d.model === 'string') setState({ modelId: d.model });
+    } else if (d.subtype === 'thinking_tokens') {
+      if (turn && typeof (d as { tokens?: number }).tokens === 'number') {
+        turn.thinkingTokens = (d as { tokens: number }).tokens;
+        setState({ runningInfo: { ...(getState().runningInfo || { startedAt: Date.now() }), thinkingTokens: turn.thinkingTokens } });
+      }
+    } else if (d.subtype === 'error') {
+      appendNotice(String(d.message || '系统错误'), true);
+    }
+    return;
+  }
+  if (d.type === 'stream_event') {
+    handleStreamEvent((d.event || {}) as Record<string, unknown>);
+    return;
+  }
+  if (d.type === 'assistant') {
+    absorbAssistant((d.message || {}) as { id?: string; content?: unknown[] });
+    return;
+  }
+  if (d.type === 'user') {
+    absorbToolResult((d.message || {}) as { content?: unknown[] });
+    return;
+  }
+  if (d.type === 'result') {
+    finishTurn(d);
+  }
+}
+
+/* ---- SSE 连接 ---- */
+export function connectChatSSE(): Promise<void> {
+  return new Promise((resolve) => {
+    const st = getState();
+    if (es && esChatId === st.chatId && es.readyState !== 2) return resolve();
+
+    closeChatSSE();
+    const url = sseUrl(
+      `/api/events?chatId=${encodeURIComponent(st.chatId)}&cwd=${encodeURIComponent(st.cwd || '')}`,
+    );
+    const source = new EventSource(url);
+    es = source;
+    esChatId = st.chatId;
+
+    let settled = false;
+    const settle = () => { if (!settled) { settled = true; resolve(); } };
+
+    source.onopen = () => { setHint(''); settle(); };
+
+    source.onmessage = (ev) => {
+      let msg: Record<string, unknown>;
+      try { msg = JSON.parse(ev.data) as Record<string, unknown>; } catch { return; }
+      switch (msg.k) {
+        case 'state':
+          setState({
+            status: (msg.status as 'idle') || 'idle',
+            cost: typeof msg.cost === 'number' ? msg.cost : getState().cost,
+            sessionId: (msg.sessionId as string) ?? getState().sessionId,
+            mode: (msg.permissionMode as string) || getState().mode,
+            modelId: (msg.model as string) || getState().modelId,
+          });
+          break;
+        case 'ev':
+          handleEvent((msg.d || {}) as Record<string, unknown>);
+          break;
+        case 'stderr': {
+          const t = String(msg.text || '').trim();
+          if (!t) break;
+          if (/error|错误|failed|denied|invalid/i.test(t)) setHint(t.split('\n')[0].slice(0, 220), true);
+          break;
+        }
+        case 'notice':
+          appendNotice(String(msg.text || ''));
+          break;
+        case 'error':
+          appendNotice(String(msg.text || '出错了'), true);
+          finishTurn(null);
+          setState({ status: 'error' });
+          break;
+        case 'exit':
+          if (turn) finishTurn(null);
+          break;
+        default:
+          break;
+      }
+    };
+
+    source.onerror = () => {
+      if (source.readyState === 2) {
+        setHint('事件流已断开，正在重连…', true);
+        setTimeout(() => { if (es === source) void connectChatSSE(); }, 1500);
+      }
+      settle();
+    };
+
+    setTimeout(settle, 2500);
+  });
+}
+
+/* ---- 发送 / 停止 ---- */
+export async function send(text: string) {
+  const st = getState();
+  if (!text.trim() || st.status === 'running') return;
+  if (!st.chatId || !st.cwd) { setState({ newChatOpen: true }); return; }
+
+  setState({
+    messages: [...st.messages, { key: nextKey(), role: 'user', blocks: [{ type: 'text', text }] }],
+    status: 'running',
+    hint: { text: '', isErr: false },
+  });
+  persist();
+
+  await connectChatSSE();
+
+  try {
+    const cur = getState();
+    await api('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatId: cur.chatId,
+        cwd: cur.cwd,
+        text,
+        sessionId: cur.sessionId || undefined,
+        permissionMode: cur.mode,
+        model: cur.settings.model,
+        extraArgs: cur.settings.extra,
+      }),
+    });
+  } catch (e) {
+    appendNotice('发送失败：' + (e as Error).message, true);
+    setState({ status: 'error' });
+    finishTurn(null);
+  }
+}
+
+export async function stop() {
+  try {
+    await api('/api/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: getState().chatId }),
+    });
+  } catch { /* 服务端会自行兜底强杀 */ }
+}

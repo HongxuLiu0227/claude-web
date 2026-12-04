@@ -1,0 +1,12 @@
+# 统一换行符，避免跨平台踩坑
+* text=auto
+
+*.js      text eol=lf
+*.md      text eol=lf
+*.sh      text eol=lf
+*.command text eol=lf
+*.json    text eol=lf
+*.cmd     text eol=crlf
+
+# 二进制
+*.png     binary

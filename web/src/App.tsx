@@ -1,0 +1,77 @@
+/* 应用骨架 + boot 逻辑：
+ * 令牌初始化 → bootstrap → 恢复上次会话（LS cw.current）→ 会话列表 → 全局事件订阅 */
+import { useEffect } from 'react';
+import { api, initToken } from '@/lib/api';
+import { LS, setState, useStore } from '@/lib/store';
+import type { BootInfo } from '@/lib/types';
+import { loadSessions, openSession, setHint } from '@/lib/sessions';
+import { closeChatSSE } from '@/lib/stream';
+import { connectGlobalEvents } from '@/lib/globalevents';
+import { Sidebar } from '@/components/Sidebar';
+import { TopBar } from '@/components/TopBar';
+import { ChatView } from '@/components/ChatView';
+import { Composer } from '@/components/Composer';
+import { NewChatDialog } from '@/components/NewChatDialog';
+import { SettingsDialog } from '@/components/SettingsDialog';
+
+function boot() {
+  initToken();
+
+  api<BootInfo>('/api/bootstrap')
+    .then((b) => {
+      setState({ boot: b });
+      if (!b.claudeVersion) {
+        setHint('找不到可用的 claude 命令，在终端运行 `node server/index.js --doctor` 查看诊断', true);
+      }
+    })
+    .catch((e) => setHint('无法连接服务端：' + (e as Error).message, true));
+
+  /* 恢复上次的会话状态 */
+  const saved = LS.get<{
+    chatId: string; cwd: string; sessionId: string | null;
+    mode: string; model: string; extra: string;
+  } | null>('current', null);
+  if (saved && saved.chatId) {
+    setState({ chatId: saved.chatId, cwd: saved.cwd, mode: saved.mode || getDefaultPerm() });
+    if (saved.sessionId) {
+      void openSession({ id: saved.sessionId, cwd: saved.cwd });
+    }
+  }
+
+  void loadSessions();
+  connectGlobalEvents();
+
+  /* 兜底轮询：SSE 推送之外，可见时每 60s 刷一次列表 */
+  const poll = setInterval(() => {
+    if (document.visibilityState === 'visible') void loadSessions();
+  }, 60000);
+
+  window.addEventListener('beforeunload', closeChatSSE);
+  return () => {
+    clearInterval(poll);
+    window.removeEventListener('beforeunload', closeChatSSE);
+  };
+}
+
+function getDefaultPerm() {
+  return useStore.getState().settings.defPerm || 'bypassPermissions';
+}
+
+export default function App() {
+  useEffect(boot, []);
+
+  return (
+    <div className="h-full flex text-foreground bg-background">
+      <Sidebar />
+      <main className="flex-1 min-w-0 flex flex-col">
+        <TopBar />
+        <div className="flex-1 min-h-0">
+          <ChatView />
+        </div>
+        <Composer />
+      </main>
+      <NewChatDialog />
+      <SettingsDialog />
+    </div>
+  );
+}

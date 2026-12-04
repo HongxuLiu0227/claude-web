@@ -1,0 +1,299 @@
+'use strict';
+/* HTTP 层：Express 路由 + 静态服务 + 自检/启动。API 契约与旧版 server.js 完全一致：
+ *   GET  /api/bootstrap         启动信息（claude 路径/版本/默认 cwd）
+ *   GET  /api/sessions          历史会话列表
+ *   GET  /api/session?id=       单个会话回放
+ *   GET  /api/events            SSE：单个 chat 的事件流
+ *   GET  /api/sessions/events   SSE：全局列表变化通知
+ *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?}
+ *   POST /api/stop              interrupt 当前回合
+ *   POST /api/close             关闭会话、杀子进程
+ *   POST /api/pick-folder       系统目录选择对话框
+ * 除静态资源外全部需要访问令牌（query.token 或 Authorization: Bearer）。 */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const express = require('express');
+
+const {
+  argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
+  PORT, HOST, PERMISSION_MODES, TOKEN,
+} = require('./config');
+const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
+const {
+  CLAUDE_BIN, probeVersion, chats, getChat, sendToChat, stopChat,
+  shutdownAll, log,
+} = require('./claude');
+const { globalClients, sseSend, sseHeaders, heartbeat } = require('./sse');
+const auth = require('./auth');
+
+function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
+
+/* ------------------------------------------------------------------ */
+/* Express app                                                         */
+/* ------------------------------------------------------------------ */
+
+const app = express();
+app.disable('x-powered-by');
+app.use('/api', auth); // 所有 API 都要令牌
+app.use(express.json({ limit: '8mb' }));
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+};
+
+/* 静态资源（web/dist）。不用 express.static：保持原有的目录穿越防护语义 */
+function serveStatic(req, res) {
+  let rel;
+  try { rel = decodeURIComponent(req.path); } catch { return res.sendStatus(400); }
+  if (rel === '/' || rel === '') rel = '/index.html';
+  const file = path.normalize(path.join(WEB_DIST, rel));
+  // 注意要带分隔符比较：裸 startsWith 会放过 dist2/ 这类同前缀的兄弟目录
+  if (!file.startsWith(WEB_DIST + path.sep)) return res.sendStatus(403);
+  fs.readFile(file, (err, data) => {
+    if (err) {
+      // 前端还没构建时给个可读的占位页，而不是裸 404
+      if (rel === '/index.html' && !exists(WEB_DIST)) {
+        res.type('text/html; charset=utf-8').send(
+          '<meta charset="utf-8"><p style="font-family:monospace;margin:2em">'
+          + '前端尚未构建：在项目根目录运行 <b>npm install && npm run build</b> 后刷新本页。</p>');
+        return;
+      }
+      res.sendStatus(404);
+      return;
+    }
+    res.set('Content-Type', MIME[path.extname(file).toLowerCase()] || 'application/octet-stream');
+    res.set('Cache-Control', 'no-cache');
+    res.send(data);
+  });
+}
+
+/* --- 启动信息 --- */
+app.get('/api/bootstrap', async (req, res) => {
+  const version = await probeVersion();
+  res.json({
+    claude: CLAUDE_BIN,
+    claudeVersion: version,
+    claudeHome: CLAUDE_HOME,
+    defaultCwd: process.cwd(),
+    home: os.homedir(),
+    permissionModes: PERMISSION_MODES,
+    platform: process.platform,
+  });
+});
+
+/* --- 会话列表 --- */
+app.get('/api/sessions', (req, res) => {
+  res.json({ sessions: scanSessions(), claudeHome: CLAUDE_HOME });
+});
+
+/* --- 单个会话内容 --- */
+app.get('/api/session', (req, res) => {
+  const data = readSession(String(req.query.id || ''));
+  if (!data) return res.status(404).json({ error: '找不到该会话记录' });
+  res.json(data);
+});
+
+/* --- 全局事件流：列表变化通知（所有页面共用） --- */
+app.get('/api/sessions/events', (req, res) => {
+  sseHeaders(res);
+  globalClients.add(res);
+  const hb = heartbeat(res);
+  req.on('close', () => { clearInterval(hb); globalClients.delete(res); });
+});
+
+/* --- SSE 事件流（单个 chat） --- */
+app.get('/api/events', (req, res) => {
+  const chatId = String(req.query.chatId || '');
+  if (!chatId) return res.status(400).json({ error: 'missing chatId' });
+  const chat = getChat(chatId, String(req.query.cwd || ''));
+
+  sseHeaders(res);
+  chat.clients.add(res);
+  sseSend(chat, 'state', {
+    status: chat.status,
+    sessionId: chat.sessionId,
+    cwd: chat.cwd,
+    cost: chat.cost,
+    permissionMode: chat.permissionMode,
+    model: chat.modelInfo ? chat.modelInfo.id : chat.model,
+  });
+  const hb = heartbeat(res);
+  req.on('close', () => {
+    clearInterval(hb);
+    chat.clients.delete(res);
+  });
+});
+
+/* --- 发送消息 --- */
+app.post('/api/chat', (req, res) => {
+  const body = req.body || {};
+  const chatId = body.chatId;
+  if (!chatId) return res.status(400).json({ error: 'missing chatId' });
+  const chat = getChat(chatId, body.cwd);
+
+  if (body.cwd && !chat.proc) chat.cwd = body.cwd;
+  if (body.permissionMode && PERMISSION_MODES.includes(body.permissionMode)) chat.permissionMode = body.permissionMode;
+  if (typeof body.model === 'string') chat.model = body.model.trim();
+  if (typeof body.extraArgs === 'string') chat.extraArgs = body.extraArgs;
+  if (body.sessionId && !chat.sessionId && !chat.proc) chat.sessionId = body.sessionId;
+
+  if (!chat.cwd || !exists(chat.cwd)) {
+    return res.status(400).json({ error: '工作目录不存在：' + (chat.cwd || '(空)') });
+  }
+
+  const ok = sendToChat(chat, String(body.text || ''));
+  res.json({ ok, sessionId: chat.sessionId, cwd: chat.cwd });
+});
+
+/* --- 停止 --- */
+app.post('/api/stop', (req, res) => {
+  const chat = chats.get((req.body || {}).chatId);
+  if (chat) stopChat(chat);
+  res.json({ ok: true });
+});
+
+/* --- 关闭会话（释放子进程） --- */
+app.post('/api/close', (req, res) => {
+  const chat = chats.get((req.body || {}).chatId);
+  if (chat) {
+    try { chat.proc && chat.proc.stdin.end(); } catch { /* ignore */ }
+    try { chat.proc && chat.proc.kill(); } catch { /* ignore */ }
+    chats.delete(chat.id);
+  }
+  res.json({ ok: true });
+});
+
+/* --- 选择文件夹 --- */
+app.post('/api/pick-folder', async (req, res) => {
+  const picked = await pickFolder();
+  res.json({ path: picked || null });
+});
+
+/* 静态资源兜底（非 /api 路径） */
+app.use((req, res) => {
+  if (req.method !== 'GET') return res.sendStatus(405);
+  serveStatic(req, res);
+});
+
+/* ------------------------------------------------------------------ */
+/* 系统交互（目录选择 / 打开浏览器）                                       */
+/* ------------------------------------------------------------------ */
+
+/** 通用：跑一个命令并把 stdout 收回来（用于系统对话框等） */
+function runCapture(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    let p;
+    try {
+      p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, ...opts });
+    } catch { return resolve(null); }
+    let out = '';
+    p.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    p.on('error', () => resolve(null));
+    p.on('exit', () => resolve(out.trim() || null));
+  });
+}
+
+/** 弹出系统的“选择文件夹”对话框，三个平台各用各的方式 */
+async function pickFolder() {
+  if (process.platform === 'win32') {
+    const script = `
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = '选择 Claude 的工作目录'
+$d.ShowNewFolderButton = $true
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }
+`;
+    return await runCapture('powershell', ['-NoProfile', '-STA', '-Command', script]);
+  }
+  if (process.platform === 'darwin') {
+    const p = await runCapture('osascript', ['-e', 'POSIX path of (choose folder with prompt "选择 Claude 的工作目录")']);
+    return p ? p.replace(/\/+$/, '') : null;
+  }
+  // Linux：优先 zenity，其次 kdialog
+  return (await runCapture('zenity', ['--file-selection', '--directory', '--title=选择 Claude 的工作目录']))
+    || (await runCapture('kdialog', ['--getexistingdirectory', process.env.HOME || '.']));
+}
+
+/** 用系统默认浏览器打开页面 */
+function openBrowser(url) {
+  try {
+    if (process.platform === 'win32') {
+      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch { /* 没有桌面环境就算了 */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* 自检（--doctor）与启动                                                */
+/* ------------------------------------------------------------------ */
+
+async function doctor() {
+  const line = (k, v) => console.log(`  ${k}：${v}`);
+  console.log('\nclaude-web 自检\n');
+
+  line('平台', `${process.platform} ${process.arch}`);
+  line('Node', process.version);
+
+  const binExists = exists(CLAUDE_BIN);
+  line('claude 路径', CLAUDE_BIN + (binExists ? '' : CLAUDE_BIN === 'claude' ? '（走 PATH）' : '  ❌ 文件不存在'));
+
+  const ver = await probeVersion();
+  line('claude 版本', ver || '❌ 调用失败：未安装 / 不在 PATH / 没有执行权限');
+
+  line('Claude 配置', exists(CLAUDE_HOME) ? CLAUDE_HOME : `${CLAUDE_HOME}  ❌ 不存在（还没登录过 claude？）`);
+
+  let count = 0;
+  try { count = scanSessions().length; } catch { /* ignore */ }
+  line('历史会话', exists(PROJECTS_DIR) ? `${count} 个（${PROJECTS_DIR}）` : `${PROJECTS_DIR}  ❌ 不存在`);
+
+  line('监听地址', `http://${HOST}:${PORT}`);
+
+  if (!ver) {
+    console.log('\n  ❌ 没检测到可用的 claude CLI。');
+    console.log('     · 先在终端跑一次 claude，确认它能正常回复；');
+    console.log('     · 仍然不行就用 --claude 指定绝对路径，或设置环境变量 CLAUDE_EXE。\n');
+    return false;
+  }
+  console.log('\n  ✅ 环境正常，运行 `npm start` 或双击启动脚本即可。\n');
+  return true;
+}
+
+function shutdown() {
+  shutdownAll();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+if (argv.doctor) {
+  doctor().then((ok) => process.exit(ok ? 0 : 1));
+} else {
+  app.listen(PORT, HOST, () => {
+    const url = `http://${HOST}:${PORT}`;
+    log(`claude: ${CLAUDE_BIN}${exists(CLAUDE_BIN) || CLAUDE_BIN === 'claude' ? '' : '  ⚠ 这个路径不存在'}`);
+    log(`transcripts: ${PROJECTS_DIR}`);
+    log(`ready → ${url}`);
+    log(`token: ${TOKEN}（已自动拼进打开的 URL；也可 --token 或 CLAUDE_WEB_TOKEN 指定）`);
+
+    probeVersion(); // 提前预热，页面打开时 bootstrap 不用等
+    watchTranscripts(); // 监听转录目录，终端里的 claude 有更新也推给页面
+
+    if (argv.open !== false && argv.open !== 'false') {
+      openBrowser(`${url}/?token=${encodeURIComponent(TOKEN)}`);
+    }
+  });
+}

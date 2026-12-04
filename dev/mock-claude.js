@@ -1,0 +1,144 @@
+/* 协议 mock：不调用 API，按 claude stream-json 的形状输出事件，用于本地联调 */
+'use strict';
+const crypto = require('crypto');
+const readline = require('readline');
+
+// 让 `--version` 探针也能正常返回（否则自检/界面会显示“未检测到”）
+if (process.argv.includes('--version') || process.argv.includes('-v')) {
+  console.log('mock-1.0.0 (Claude Code)');
+  process.exit(0);
+}
+
+const SESSION = process.argv.includes('--resume')
+  ? process.argv[process.argv.indexOf('--resume') + 1]
+  : crypto.randomUUID();
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function emit(o) { process.stdout.write(JSON.stringify(o) + '\n'); }
+
+function init() {
+  emit({
+    type: 'system', subtype: 'init', cwd: process.cwd(), session_id: SESSION,
+    tools: ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Task', 'WebFetch'],
+    mcp_servers: [], model: 'mock-model', permissionMode: 'bypassPermissions',
+    apiKeySource: 'none', claude_code_version: 'mock-1.0', uuid: crypto.randomUUID(),
+  });
+}
+
+function delta(index, d) {
+  emit({
+    type: 'stream_event', session_id: SESSION, parent_tool_use_id: null,
+    event: { type: 'content_block_delta', index, delta: d },
+  });
+}
+
+function startBlock(index, block) {
+  emit({
+    type: 'stream_event', session_id: SESSION, parent_tool_use_id: null,
+    event: { type: 'content_block_start', index, content_block: block },
+  });
+}
+
+function stopBlock(index) {
+  emit({
+    type: 'stream_event', session_id: SESSION, parent_tool_use_id: null,
+    event: { type: 'content_block_stop', index },
+  });
+}
+
+function assistantMsg(id, blocks) {
+  emit({
+    type: 'assistant', parent_tool_use_id: null, session_id: SESSION,
+    uuid: crypto.randomUUID(),
+    message: { id, type: 'message', role: 'assistant', model: 'mock-model', content: blocks, stop_reason: null, stop_sequence: null, usage: { input_tokens: 120, output_tokens: 30 } },
+  });
+}
+
+const REPLY = `好的，我看了下这个目录。
+
+## 结论
+
+- 这是一个 **测试** 项目，入口在 \`index.js\`
+- 依赖不多，可以直接跑
+
+\`\`\`js
+const x = 1 + 1;
+console.log(x); // 2
+\`\`\`
+
+| 文件 | 作用 |
+| --- | --- |
+| index.js | 入口 |
+| package.json | 配置 |
+
+> 提示：以上都是 mock 数据。
+
+需要我继续做点什么吗？`;
+
+async function turn(text) {
+  init();
+  const msgId = 'msg_' + crypto.randomUUID().slice(0, 8);
+  emit({ type: 'stream_event', session_id: SESSION, event: { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: 'mock-model', content: [] } } });
+
+  /* 思考块 */
+  startBlock(0, { type: 'thinking', thinking: '' });
+  for (const t of ['用户想让我看看目录。', '先列一下文件，再总结。']) {
+    await sleep(120);
+    delta(0, { type: 'thinking_delta', thinking: t + '\n' });
+  }
+  stopBlock(0);
+  assistantMsg(msgId, [{ type: 'thinking', thinking: '用户想让我看看目录。\n先列一下文件，再总结。\n' }]);
+
+  /* 文本 */
+  startBlock(1, { type: 'text', text: '' });
+  const head = '好的，我先看看这个目录里有什么。\n\n';
+  for (const ch of head) { await sleep(8); delta(1, { type: 'text_delta', text: ch }); }
+  stopBlock(1);
+
+  /* 工具调用 */
+  const toolId = 'tool_' + crypto.randomUUID().slice(0, 8);
+  const input = { command: 'ls -la', description: '列出目录内容' };
+  const json = JSON.stringify(input);
+  startBlock(2, { type: 'tool_use', id: toolId, name: 'Bash', input: {} });
+  for (let i = 0; i < json.length; i += 7) { await sleep(15); delta(2, { type: 'input_json_delta', partial_json: json.slice(i, i + 7) }); }
+  stopBlock(2);
+  assistantMsg(msgId, [{ type: 'text', text: head }, { type: 'tool_use', id: toolId, name: 'Bash', input }]);
+
+  await sleep(400);
+
+  /* 工具结果 */
+  emit({
+    type: 'user', session_id: SESSION, uuid: crypto.randomUUID(),
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'total 12\ndrwxr-xr-x 1 user 197121 0 Dec 3 15:00 .\n-rw-r--r-- 1 user 197121 42 Dec 3 15:00 index.js\ndrwxr-xr-x 1 user 197121 0 Dec 3 15:00 node_modules', is_error: false }] },
+  });
+
+  /* 第二段文本（流式） */
+  const msg2 = 'msg_' + crypto.randomUUID().slice(0, 8);
+  emit({ type: 'stream_event', session_id: SESSION, event: { type: 'message_start', message: { id: msg2, type: 'message', role: 'assistant', model: 'mock-model', content: [] } } });
+  startBlock(0, { type: 'text', text: '' });
+  for (const ch of REPLY) { await sleep(6); delta(0, { type: 'text_delta', text: ch }); }
+  stopBlock(0);
+  assistantMsg(msg2, [{ type: 'text', text: REPLY }]);
+
+  emit({
+    type: 'result', subtype: 'success', is_error: false, duration_ms: 4200, num_turns: 2,
+    result: REPLY, session_id: SESSION, total_cost_usd: 0.0123,
+    usage: { input_tokens: 1200, output_tokens: 210 },
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let o;
+  try { o = JSON.parse(line); } catch { return; }
+  if (o.type === 'control_request') {
+    emit({ type: 'control_response', response: { subtype: 'success', request_id: o.request_id } });
+    emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 10, num_turns: 1, result: 'interrupted', session_id: SESSION, total_cost_usd: 0.0123 });
+    return;
+  }
+  if (o.type === 'user') {
+    const text = (o.message && o.message.content && o.message.content[0] && o.message.content[0].text) || '';
+    turn(text).catch((e) => { process.stderr.write('mock error: ' + e.message + '\n'); });
+  }
+});

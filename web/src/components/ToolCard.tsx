@@ -1,0 +1,181 @@
+/* 工具调用卡片：头部（箭头+名称徽章+摘要+三态状态），展开看输入/输出。
+ * 新增能力：Edit / Write / MultiEdit 用 react-diff-view 渲染 diff，不再是裸 JSON。 */
+import { useState } from 'react';
+import { createTwoFilesPatch } from 'diff';
+import { parseDiff, Diff, Hunk } from 'react-diff-view';
+import 'react-diff-view/style/index.css';
+import type { Block } from '@/lib/types';
+import { cn } from '@/lib/utils';
+
+type ToolBlock = Extract<Block, { type: 'tool_use' }>;
+
+/* 摘要键优先级：取第一个非空字符串做一行摘要（与旧版一致） */
+const SUMMARY_KEYS = ['command', 'file_path', 'path', 'pattern', 'url', 'description', 'query', 'prompt'];
+
+function summary(input: unknown): string {
+  if (input == null) return '';
+  if (typeof input === 'string') return input.slice(0, 140);
+  const o = input as Record<string, unknown>;
+  for (const k of SUMMARY_KEYS) {
+    const v = o[k];
+    if (typeof v === 'string' && v) {
+      let s = v;
+      if (k === 'pattern' && typeof o.path === 'string' && o.path) s += ' · ' + o.path;
+      return s.length > 140 ? s.slice(0, 140) : s;
+    }
+  }
+  try {
+    return JSON.stringify(input).slice(0, 130);
+  } catch {
+    return '';
+  }
+}
+
+const MAX_OUTPUT = 6000;
+
+function prettyJson(v: unknown): string {
+  if (typeof v === 'string') return v;
+  try {
+    return JSON.stringify(v, null, 2);
+  } catch {
+    return String(v);
+  }
+}
+
+/* Edit/Write/MultiEdit → 合成 unified diff */
+interface Patch {
+  file: string;
+  oldStr: string;
+  newStr: string;
+}
+
+function buildPatches(name: string, input: unknown): Patch[] {
+  const o = (input || {}) as Record<string, unknown>;
+  const file = String(o.file_path || 'file');
+  if (name === 'Edit' && typeof o.old_string === 'string') {
+    return [{ file, oldStr: o.old_string, newStr: String(o.new_string ?? '') }];
+  }
+  if (name === 'Write' && typeof o.content === 'string') {
+    return [{ file, oldStr: '', newStr: o.content }];
+  }
+  if (name === 'MultiEdit' && Array.isArray(o.edits)) {
+    return (o.edits as Array<Record<string, unknown>>).map((e) => ({
+      file,
+      oldStr: String(e.old_string ?? ''),
+      newStr: String(e.new_string ?? ''),
+    }));
+  }
+  return [];
+}
+
+function DiffView({ patch }: { patch: Patch }) {
+  let diffText: string;
+  try {
+    diffText = createTwoFilesPatch(patch.file, patch.file, patch.oldStr, patch.newStr, '', '', { context: 3 });
+  } catch {
+    return null;
+  }
+  // react-diff-view 的解析器不认 createTwoFilesPatch 加的 Index:/=== 头，先剥掉
+  const clean = diffText
+    .split('\n')
+    .filter((l) => !l.startsWith('Index:') && !l.startsWith('==='))
+    .join('\n');
+  let files;
+  try {
+    files = parseDiff(clean, { nearbySequences: 'zip' });
+  } catch {
+    return null;
+  }
+  const [{ type, hunks }] = files;
+  return (
+    <Diff
+      className="diff"
+      viewType="unified"
+      diffType={type}
+      hunks={hunks}
+      optimizeSelection={false}
+    >
+      {(hs) => hs.map((h) => <Hunk key={h.content} hunk={h} />)}
+    </Diff>
+  );
+}
+
+export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  const hasResult = block.result !== undefined;
+  const state = block.isError ? 'err' : hasResult ? 'done' : pending ? 'running' : 'done';
+  const stateLabel =
+    state === 'err' ? '✕ 失败' : state === 'done' ? '✓ 完成' : '执行中…';
+
+  const patches = typeof block.input === 'object' && block.input !== null
+    ? buildPatches(block.name, block.input)
+    : [];
+  const showDiff = patches.length > 0;
+
+  const output = block.result ?? '';
+  const truncated =
+    !expanded && output.length > MAX_OUTPUT ? output.slice(0, MAX_OUTPUT) : output;
+
+  return (
+    <div className="my-2 rounded-xl border border-border bg-card text-sm overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-accent/50 transition-colors"
+      >
+        <span className={cn('text-muted-foreground transition-transform', open && 'rotate-90')}>▸</span>
+        <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-primary/15 text-primary">
+          {block.name || 'tool'}
+        </span>
+        <span className="flex-1 truncate text-muted-foreground text-xs">
+          {summary(block.input)}
+        </span>
+        <span className={cn(
+          'text-xs shrink-0',
+          state === 'done' && 'text-green',
+          state === 'err' && 'text-destructive',
+          state === 'running' && 'text-muted-foreground animate-pulse',
+        )}>
+          {stateLabel}
+        </span>
+      </button>
+
+      {open && (
+        <div className="border-t border-border px-3 py-2 space-y-3">
+          <div>
+            <div className="text-xs text-muted-foreground mb-1">输入</div>
+            {showDiff ? (
+              patches.map((p, i) => <DiffView key={i} patch={p} />)
+            ) : (
+              <pre className="font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all text-foreground/90">
+                {prettyJson(block.input)}
+              </pre>
+            )}
+          </div>
+          {hasResult && (
+            <div>
+              <div className="text-xs text-muted-foreground mb-1">输出</div>
+              <pre className={cn(
+                'font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all',
+                block.isError ? 'text-destructive' : 'text-foreground/90',
+              )}>
+                {truncated}
+              </pre>
+              {!expanded && output.length > MAX_OUTPUT && (
+                <button
+                  type="button"
+                  onClick={() => setExpanded(true)}
+                  className="mt-1 text-xs text-primary hover:underline"
+                >
+                  展开全部（{output.length.toLocaleString()} 字符）
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

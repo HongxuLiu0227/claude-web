@@ -1,0 +1,166 @@
+# Claude Web — 把 Claude Code 搬到浏览器里聊
+
+在终端里用 Claude Code，阅读体验差、长回复难翻、代码块看不清。这个工具把同一个 CLI 的对话搬到网页上：
+
+- **左边**：`~/.claude/projects` 里所有历史会话，按项目分组，点开就能看，还能**接着聊**。列表自动刷新——网页里聊完一轮、别的标签页、甚至终端里的 `claude` 有更新都会同步；打开着的历史会话内容也会跟着外部更新实时刷新。
+- **中间**：聊天界面。流式逐字输出、完整 Markdown（GFM 表格/引用/列表）、**shiki 语法高亮**（VS Code 同款引擎、Tokyo Night 主题）、可折叠的思考过程。
+- **工具调用**：读文件、改代码、跑命令都会以卡片形式出现在对话里，展开能看到输入参数和真实输出；**Edit / Write / MultiEdit 直接渲染 diff**，一眼看清改了什么。
+- **右边没有**：没有云端、没有账号体系。纯本机，只监听 `127.0.0.1`。
+
+---
+
+## 快速开始
+
+1. 确认装过 [Node.js](https://nodejs.org) 18+ 和 Claude Code CLI（`claude` 命令能跑、已登录）。
+2. 首次运行装依赖并构建前端：`npm install && npm run build`
+3. 启动：
+
+| 系统 | 怎么启动 |
+|---|---|
+| Windows | 双击 **`start.cmd`**（首次运行会自动装依赖 + 构建） |
+| macOS | 双击 **`start.command`**（首次先在终端执行一次 `chmod +x start.command`） |
+| Linux | `sh start.sh` |
+
+4. 浏览器自动打开 `http://127.0.0.1:7788/?token=...`（**token 由服务端生成并自动拼进 URL**），点右上角 **＋**，填上项目目录，开始聊。
+
+命令行启动（可选参数）：
+
+```bash
+npm start                              # 默认 7788 端口，自动开浏览器
+node server/index.js --port 8080       # 换端口
+node server/index.js --open false      # 不自动开浏览器（远程环境用）
+node server/index.js --claude /usr/local/bin/claude   # 手动指定 CLI 路径
+node server/index.js --token mytoken   # 手动指定访问令牌（也可 CLAUDE_WEB_TOKEN 环境变量）
+node server/index.js --idle-timeout 30 # 空闲 30 分钟后挂起 claude 进程（默认 15，0 = 不挂起）
+npm run doctor                         # 环境自检：claude 路径 / 版本 / 转录目录
+```
+
+> 关闭窗口 / `Ctrl+C` 即停止服务；Claude 子进程会一起退出。
+
+### 关于访问令牌
+
+服务本身没有鉴权体系，但加了**单 token 防护**：启动时随机生成（打印在日志里），自动拼进打开的浏览器 URL，之后存进浏览器 localStorage。所有 API 都要带 token（页面里的请求自动带），主要防的是「恶意网页向 127.0.0.1 发请求」这种本机攻击面。**请不要把服务暴露到公网/局域网**，「全自动」模式下等于把本机 shell 交出去。
+
+### 开发模式
+
+```bash
+npm run dev       # 服务端(7788) + Vite 热更新(5173，/api 自动代理) 并行
+npm run build     # 构建前端到 web/dist（生产模式由服务端直接 serve）
+npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/SSE/空闲回收/diff 等 12 项）
+```
+
+---
+
+## 和终端里用有什么区别
+
+| | 终端里的 `claude` | 这个网页 |
+|---|---|---|
+| 对话内容 | 终端文本 | 流式 Markdown、shiki 代码高亮、可折叠思考过程 |
+| 工具调用 | 紧凑打印 | 独立卡片，Edit/Write 直接看 diff |
+| 历史会话 | `/resume` 翻列表 | 侧边栏按项目分组，搜索、点击即读，外部更新实时同步 |
+| 权限确认 | 交互式弹窗 | 顶部下拉选择（见下） |
+| 换个目录 | `cd` 再启动 | 新建对话时选目录 |
+
+**会话是同一份。** 网页里聊的内容同样写进 `~/.claude/projects/<项目>/<sessionId>.jsonl`，所以在网页里开的历史会话可以接着聊，在终端里 `claude --resume <id>` 也能接着聊。
+
+---
+
+## 权限模式（重要）
+
+非交互模式下 Claude 没法弹确认框，所以用顶部的下拉框一次性定策略：
+
+| 选项 | 行为 | 适用 |
+|---|---|---|
+| **全自动**（默认） | 读写文件、执行命令都不问 | 自己本机、信任的仓库 |
+| 自动改文件 | 改文件自动放行，需要确认的命令会被拒绝 | 谨慎一点 |
+| 默认（受限） | 大部分工具会被自动拒绝 | 只想让它读代码 |
+| 只读规划 | 只出方案不动手 | 讲解、评审 |
+
+⚠️ **全自动等于 `--dangerously-skip-permissions` 的风险**：Claude 真的会执行命令、改文件。请只在自己机器上用。
+
+---
+
+## 工作原理
+
+```
+浏览器 (SSE) ⇄ server/ (Express) ⇄ claude -p --input-format stream-json --output-format stream-json
+                    │
+                    └── 读 ~/.claude/projects/**.jsonl 做历史列表与回放（fs.watch 监听变化）
+```
+
+1. 服务端用 `spawn` 起一个**常驻**的 `claude` 子进程，`stdin` 喂用户消息（JSON 行），`stdout` 读事件流。
+2. `--include-partial-messages` 让 CLI 吐出逐字增量，界面才有打字机效果。
+3. 服务端把事件通过 **SSE** 推给浏览器；前端按 `content_block_*` 事件组装文本/思考/工具卡片。
+4. 会话 ID 来自 CLI 的 `init` 事件；切换历史会话时用 `--resume <id>` 接上上下文。
+5. **空闲回收**：15 分钟（可调）没活动的会话自动挂起子进程，下次发消息用 `--resume` 无痕接回，不丢上下文。
+6. 中文经 stdin 时统一转成 `\uXXXX` 转义（Windows 控制台按 GBK 解码 stdin，直接写 UTF-8 会乱码）。
+7. 所有 API 校验访问令牌（`--token` 或启动时随机生成）。
+
+---
+
+## 常见问题
+
+**发消息后一直"生成中"，最后冒出一句 401？**
+Claude Code 自己的凭据过期了，和本工具无关。先单独跑一次 `claude` 确认能正常回复；
+检查 `~/.claude/settings.json` 里的 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` 是否有效。
+
+**页面提示"访问令牌无效"？**
+token 每次启动随机生成。用日志里打印的最新 URL 重新打开页面即可（或重启服务后刷新）。
+
+**提示找不到 claude？**
+先跑 `npm run doctor` 看自检，它会告诉你试过哪些路径、claude 能不能调起来。
+也可以用 `--claude` 指定路径，或设置环境变量 `CLAUDE_EXE`。
+
+**端口被占用？**
+`node server/index.js --port 8090`。
+
+**历史列表是空的？**
+列表读的是 `~/.claude/projects`。如果从没用终端版聊过，那就是空的，新建对话即可。
+注意 Claude Code 默认只保留 30 天内的转录（`cleanupPeriodDays`），更早的会被它自己清掉。
+
+**停止按钮做了什么？**
+先发一个 `interrupt` 控制请求（让本轮优雅结束），2.5 秒内没结束才强制杀进程；
+强杀之后的下一句话会用 `--resume` 把会话接回来。
+
+**能不能多开？**
+可以，多个标签页连同一个会话会共享事件流；不同标签页各开各的对话互不影响。
+
+---
+
+## 放到 GitHub 上给别人用
+
+可以，仓库里没有任何本机私有信息：不包含凭据、不包含 `~/.claude` 的数据、也没有硬编码路径。
+别人克隆后只要有 Node 18+ 和已登录的 Claude Code CLI，跑 `npm install && npm run build && npm start` 就能用。
+
+几点要注意：
+
+- **凭据不共享**。每个人用自己的 `~/.claude`（登录态 / `ANTHROPIC_AUTH_TOKEN`），
+  工具只是读本机这份配置。别把自己的 `~/.claude/settings.json` 提交进仓库。
+- **不要暴露到公网**。服务只监听 `127.0.0.1`，token 只防本机攻击面，不构成公网鉴权。
+  要给局域网用请自行加反代和鉴权，风险自负。
+- `dev/` 里是开发自测脚本（mock CLI、e2e 测试、CDP 截图），不影响运行。
+
+---
+
+## 文件结构
+
+```
+claude-web/
+├─ server/                 服务端（Node.js + Express）
+│  ├─ index.js                路由 / 静态服务 / 自检 / 启动
+│  ├─ claude.js               claude 进程管理：spawn / resume / 空闲回收 / interrupt
+│  ├─ transcripts.js          jsonl 转录解析 + fs.watch 变更监听
+│  ├─ sse.js                  两条 SSE 通道（聊天事件 / 列表刷新）
+│  ├─ auth.js                 访问令牌中间件
+│  └─ config.js               启动参数与常量
+├─ web/                    前端（React 18 + TypeScript + Vite + Tailwind + shadcn/ui）
+│  ├─ src/components/         Sidebar / ChatView / ToolCard(diff) / Markdown(shiki) / Composer / TopBar / 弹窗
+│  ├─ src/lib/                zustand store / SSE 流式组装 / API client / shiki 懒加载
+│  └─ vite.config.ts          dev 代理 /api → 7788
+├─ dev/                    mock CLI、e2e 测试、CDP 截图脚本（不影响运行）
+├─ start.cmd / start.command / start.sh   三平台一键启动（首次自动 install + build）
+├─ LICENSE                 MIT
+└─ .gitignore
+```
+
+`dev/` 里不是运行必需的，删掉不影响使用。

@@ -1,0 +1,24 @@
+{
+  "name": "claude-web",
+  "version": "2.0.0",
+  "description": "把 Claude Code 搬到浏览器里聊 —— 本机网页前端",
+  "private": true,
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "start": "node server/index.js",
+    "doctor": "node server/index.js --doctor",
+    "dev": "concurrently \"node server/index.js --open false\" \"npm -w web run dev\"",
+    "build": "npm run build -w web",
+    "test": "node dev/test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  },
+  "license": "MIT"
+}
