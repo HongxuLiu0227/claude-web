@@ -44,6 +44,7 @@ interface Store {
   newChatOpen: boolean;
   settingsOpen: boolean;
   runningInfo: { startedAt: number; thinkingTokens: number } | null;
+  theme: 'light' | 'dark';
 }
 
 const defaultSettings: Settings = { model: '', extra: '', defPerm: 'bypassPermissions' };
@@ -70,6 +71,7 @@ export const useStore = create<Store>(() => {
     newChatOpen: false,
     settingsOpen: false,
     runningInfo: null,
+    theme: 'dark',
   };
 });
 

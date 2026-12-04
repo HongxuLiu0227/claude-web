@@ -4,8 +4,42 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  /* Tokyo Night → shadcn tokens（深色单主题） */
+  /* 亮色主题 */
   --radius: 0.75rem;
+  --background: #f6f7f9;
+  --foreground: #1f2430;
+  --card: #ffffff;
+  --card-foreground: #1f2430;
+  --popover: #ffffff;
+  --popover-foreground: #1f2430;
+  --primary: #4c6ef5;
+  --primary-foreground: #ffffff;
+  --secondary: #eef1f5;
+  --secondary-foreground: #1f2430;
+  --muted: #eef1f5;
+  --muted-foreground: #667085;
+  --accent: #e8ecf2;
+  --accent-foreground: #1f2430;
+  --destructive: #e0445a;
+  --destructive-foreground: #ffffff;
+  --border: #dde2ea;
+  --input: #dde2ea;
+  --ring: #4c6ef5;
+
+  /* 扩展色（亮色版） */
+  --violet: #7c3aed;
+  --green: #2f9e44;
+  --amber: #b9800a;
+  --panel-2: #eef1f5;
+  --panel-3: #e3e9f0;
+  --line-soft: #e8ecf2;
+  --muted-2: #98a2b3;
+  --accent-dim: #c9d4e5;
+  --code-bg: #f2f4f7;
+}
+
+.dark {
+  /* Tokyo Night 暗色主题 */
   --background: #0b0e13;
   --foreground: #dde4ee;
   --card: #10141b;
@@ -35,6 +69,7 @@
   --line-soft: #1a2029;
   --muted-2: #65717f;
   --accent-dim: #2b3a58;
+  --code-bg: #0d1117;
 }
 
 @theme inline {
@@ -165,7 +200,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow: hidden;
-  background: #0d1117;
+  background: var(--code-bg);
 }
 .code-head {
   display: flex;

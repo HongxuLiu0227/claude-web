@@ -26,9 +26,14 @@ let promise: Promise<Highlighter> | null = null;
 
 export function getHighlighter(): Promise<Highlighter> {
   if (!promise) {
-    promise = createHighlighter({ themes: ['tokyo-night'], langs: LANGS });
+    // 亮暗双主题：暗色沿用 Tokyo Night（与本站暗色一致），亮色用 GitHub Light
+    promise = createHighlighter({ themes: ['tokyo-night', 'github-light'], langs: LANGS });
   }
   return promise;
+}
+
+export function shikiTheme(mode: 'light' | 'dark'): string {
+  return mode === 'dark' ? 'tokyo-night' : 'github-light';
 }
 
 export function normLang(lang: string): string {

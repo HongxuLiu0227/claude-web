@@ -1,7 +1,8 @@
 /* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
-import { Menu, Settings as SettingsIcon } from 'lucide-react';
+import { Menu, Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
+import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
@@ -32,6 +33,7 @@ export function TopBar() {
   const status = useStore((s) => s.status);
   const cost = useStore((s) => s.cost);
   const mode = useStore((s) => s.mode);
+  const theme = useStore((s) => s.theme);
   const permModes = useStore((s) => s.boot?.permissionModes ?? DEFAULT_PERMS);
 
   const busy = status === 'running' || status === 'starting';
@@ -90,6 +92,15 @@ export function TopBar() {
             ))}
           </SelectContent>
         </Select>
+
+        <button
+          type="button"
+          className="text-muted-foreground hover:text-foreground transition-colors"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '切换亮色主题' : '切换暗色主题'}
+        >
+          {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+        </button>
 
         <button
           type="button"

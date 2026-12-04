@@ -2,6 +2,7 @@
  * 令牌初始化 → bootstrap → 恢复上次会话（LS cw.current）→ 会话列表 → 全局事件订阅 */
 import { useEffect } from 'react';
 import { api, initToken } from '@/lib/api';
+import { initTheme } from '@/lib/theme';
 import { LS, setState, useStore } from '@/lib/store';
 import type { BootInfo } from '@/lib/types';
 import { loadSessions, openSession, setHint } from '@/lib/sessions';
@@ -16,6 +17,7 @@ import { SettingsDialog } from '@/components/SettingsDialog';
 
 function boot() {
   initToken();
+  initTheme();
 
   api<BootInfo>('/api/bootstrap')
     .then((b) => {
