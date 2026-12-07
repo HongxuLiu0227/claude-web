@@ -18,11 +18,19 @@ export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || '';
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export async function api<T = unknown>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers = { ...(opts.headers || {}), Authorization: `Bearer ${getToken()}` } as HeadersInit;
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) {
-    throw new Error('访问令牌无效：请用启动日志里打印的 URL 打开页面（或重启服务获取新令牌）');
+    throw new ApiError('访问令牌无效：请用启动日志里打印的 URL 打开页面（或重启服务获取新令牌）', 401);
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -30,7 +38,7 @@ export async function api<T = unknown>(path: string, opts: RequestInit = {}): Pr
       const j = (await res.json()) as { error?: string };
       if (j.error) msg = j.error;
     } catch { /* ignore */ }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return (await res.json()) as T;
 }

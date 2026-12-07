@@ -1,6 +1,12 @@
 /* 自包含端到端测试：用 dev/mock-claude.js 冒充 claude CLI 起服务器。
- * 覆盖：鉴权、静态文件/目录穿越、SSE 事件流、空闲回收、--resume 恢复、
- *       列表变化推送、启动配置（权限/模型/额外参数）变更后的进程重启链路。
+ * 覆盖：鉴权、静态文件/目录穿越、SSE、空闲回收、resume、列表推送，
+ *       以及「启动配置变更 → 重启生效」全链路（含竞态与失败场景）。
+ *
+ * 断言依据两类信号（不只看接口返回）：
+ *  1. mock 的 init 事件附带实际 argv / pid / session_id
+ *  2. MOCK_LOG 进程记录文件：start / exit / msg / sigterm / late-result，
+ *     用于断言进程与消息的顺序和次数
+ *
  * 运行：npm test（mock CLI，不消耗 API；转录目录隔离在临时目录） */
 'use strict';
 const { spawn } = require('child_process');
@@ -13,7 +19,9 @@ const PORT = 7793;
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'test-token-123';
 const IDLE_SEC = 3; // --idle-timeout 0.05 分钟
-const FAKE_CLAUDE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-claude-home-'));
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-'));
+const FAKE_CLAUDE_HOME = path.join(TMP, 'claude-home');
+const MOCK_LOG = path.join(TMP, 'mock-log.jsonl');
 
 const results = [];
 function check(name, ok, detail = '') {
@@ -28,31 +36,52 @@ async function get(pathname, withAuth = true) {
   return { status: res.status, body: await res.text() };
 }
 
-function postChat(chatId, text, extra = {}) {
-  return fetch(`${BASE}/api/chat`, {
+async function postChat(chatId, text, extra = {}) {
+  const res = await fetch(`${BASE}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
     body: JSON.stringify({ chatId, cwd: ROOT, text, ...extra }),
   });
+  let body = {};
+  try { body = await res.json(); } catch { /* ignore */ }
+  return { status: res.status, body };
+}
+
+/* mock 进程记录（JSONL）：每次调用读全文件，返回 {event,...} 数组 */
+function readMockLog() {
+  try {
+    return fs.readFileSync(MOCK_LOG, 'utf8')
+      .split('\n').filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+      .filter(Boolean);
+  } catch { return []; }
+}
+/* 从某条记录开始往后的日志（场景隔离用） */
+function logSince(marker) {
+  const all = readMockLog();
+  const i = marker === null ? 0 : all.findIndex((r) => r.event === 'msg' && r.text === marker);
+  return i < 0 ? [] : all.slice(i);
 }
 
 /* 打开一个 chat 的 SSE 流，返回事件收集器 */
 function openChatStream(chatId) {
   const seen = {
-    inits: [],       // 每次 init 事件的 { argv, pid, session_id }
+    inits: [],        // { argv, pid, session_id }
     results: 0,
+    resultTexts: [],
     exits: [],
     notices: [],
     states: [],
     errors: [],
     text: '',
+    close: null,
   };
-  const ready = (async () => {
+  (async () => {
     const es = await fetch(`${BASE}/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}`);
     const reader = es.body.getReader();
+    seen.close = () => reader.cancel();
     const dec = new TextDecoder();
     let buf = '';
-    seen.close = () => reader.cancel();
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -72,15 +101,14 @@ function openChatStream(chatId) {
           if (d.type === 'system' && d.subtype === 'init') {
             seen.inits.push({ argv: d.argv || [], pid: d.pid, session_id: d.session_id });
           }
-          if (d.type === 'result') seen.results++;
+          if (d.type === 'result') { seen.results++; seen.resultTexts.push(d.result || ''); }
           if (d.type === 'stream_event' && d.event && d.event.type === 'content_block_delta' && d.event.delta.text) {
             seen.text += d.event.delta.text;
           }
         }
       }
     }
-  })();
-  ready.catch(() => {});
+  })().catch(() => {});
   return seen;
 }
 
@@ -93,16 +121,23 @@ async function waitFor(cond, timeoutMs, what) {
   return false;
 }
 
+function argvHas(argv, flag, value) {
+  const i = argv.indexOf(flag);
+  return i >= 0 && (value === undefined || argv[i + 1] === value);
+}
+
 async function main() {
-  /* ---- 用 mock CLI 启动服务器（转录目录隔离到临时目录） ---- */
   fs.mkdirSync(path.join(FAKE_CLAUDE_HOME, 'projects'), { recursive: true });
-  const env = { ...process.env, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: FAKE_CLAUDE_HOME };
+  const env = {
+    ...process.env,
+    CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'),
+    CLAUDE_CONFIG_DIR: FAKE_CLAUDE_HOME,
+    MOCK_LOG,
+  };
   const srv = spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
-    '--port', String(PORT),
-    '--open', 'false',
-    '--token', TOKEN,
-    '--idle-timeout', String(IDLE_SEC / 60),
+    '--port', String(PORT), '--open', 'false',
+    '--token', TOKEN, '--idle-timeout', String(IDLE_SEC / 60),
   ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let ready = false;
@@ -122,7 +157,6 @@ async function main() {
     const index = await get('/');
     check('GET / 返回页面', index.status === 200 && index.body.includes('<'), `HTTP ${index.status}`);
 
-    // WHATWG URL 解析会归一化 ../（含 %2e%2e 形式），但不会解码 %2f
     const distDir = path.join(ROOT, 'web', 'dist');
     const evilDir = distDir.slice(0, distDir.lastIndexOf(path.sep)) + path.sep + 'dist2';
     fs.mkdirSync(evilDir, { recursive: true });
@@ -134,85 +168,169 @@ async function main() {
       fs.rmSync(evilDir, { recursive: true, force: true });
     }
 
-    /* ================= 场景 1：切换权限模式后，下一条消息用新配置重启 ================= */
+    /* ================= 场景 1：权限变更（空闲）→ 新进程 + 新权限 + resume ================= */
     {
-      const c1 = 'cfg-change-' + Date.now();
+      const c1 = 'perm-' + Date.now();
       const s = openChatStream(c1);
-      await postChat(c1, '第一轮', { permissionMode: 'bypassPermissions' });
-      await waitFor(() => s.results >= 1, 15000, 'cfg-change 第一轮 result');
-      check('场景1 第一轮完成（全自动）', s.results === 1, `results=${s.results}`);
+      await postChat(c1, 'P1-第一轮', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.results >= 1, 15000, 'S1 第一轮');
+      await postChat(c1, 'P1-第二轮', { permissionMode: 'plan' });
+      await waitFor(() => s.results >= 2, 15000, 'S1 第二轮');
 
-      await postChat(c1, '第二轮', { permissionMode: 'plan' });
-      await waitFor(() => s.results >= 2, 15000, 'cfg-change 第二轮 result');
       const [i1, i2] = s.inits;
-      check('场景1 两轮各起了一次进程（init 两次）', s.inits.length === 2, `inits=${s.inits.length}`);
-      check('场景1 第二轮是新进程（pid 不同）', i1 && i2 && i1.pid !== i2.pid, `${i1?.pid} → ${i2?.pid}`);
-      const argv2 = (i2 && i2.argv) || [];
-      check('场景1 第二轮实际启动参数含 plan', argv2.includes('--permission-mode') && argv2[argv2.indexOf('--permission-mode') + 1] === 'plan', argv2.join(' '));
-      check('场景1 第二轮带 --resume 且 sessionId 一致', argv2.includes('--resume') && i1 && i2 && i2.argv[argv2.indexOf('--resume') + 1] === i1.session_id, i2 ? i2.session_id : '');
+      check('S1 第二轮换了新进程', s.inits.length === 2 && i1.pid !== i2.pid, `${i1?.pid} → ${i2?.pid}`);
+      check('S1 第二轮实际 argv 含 plan', !!i2 && argvHas(i2.argv, '--permission-mode', 'plan'), i2 ? i2.argv.join(' ') : '');
+      check('S1 --resume 保持 sessionId', !!i2 && argvHas(i2.argv, '--resume', i1.session_id), i2 ? i2.session_id : '');
+
+      const log = logSince('P1-第一轮');
+      const order = ['msg:P1-第一轮', 'exit', 'start', 'msg:P1-第二轮'].map((want) => {
+        if (want.startsWith('msg:')) return log.findIndex((r) => r.event === 'msg' && r.text === want.slice(4));
+        return log.findIndex((r) => r.event === want);
+      });
+      check('S1 mock 记录顺序：msg1 < exit1 < start2 < msg2', order.every((x) => x >= 0) && order[0] < order[1] && order[1] < order[2] && order[2] < order[3], JSON.stringify(order));
       s.close();
     }
 
-    /* ================= 场景 2：配置不变时复用同一进程 ================= */
+    /* ================= 场景 2：模型/额外参数变更 & 配置不变复用 ================= */
     {
-      const c2 = 'cfg-same-' + Date.now();
+      const c2 = 'model-' + Date.now();
       const s = openChatStream(c2);
-      await postChat(c2, '第一轮', { permissionMode: 'bypassPermissions' });
-      await waitFor(() => s.results >= 1, 15000, 'cfg-same 第一轮');
-      await postChat(c2, '第二轮', { permissionMode: 'bypassPermissions' });
-      await waitFor(() => s.results >= 2, 15000, 'cfg-same 第二轮');
-      check('场景2 两轮复用同一进程（pid 相同）', s.inits.length === 2 && s.inits[0].pid === s.inits[1].pid, `pid=${s.inits[0]?.pid}`);
-      check('场景2 无重启（无 exit 事件）', s.exits.length === 0, `exits=${s.exits.length}`);
+      await postChat(c2, 'M1', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.results >= 1, 15000, 'S2 M1');
+
+      // 模型变更
+      await postChat(c2, 'M2', { permissionMode: 'bypassPermissions', model: 'sonnet' });
+      await waitFor(() => s.results >= 2, 15000, 'S2 M2');
+      const iM2 = s.inits[s.inits.length - 1];
+      check('S2 模型变更后 argv 含 --model sonnet', argvHas(iM2.argv, '--model', 'sonnet'), iM2.argv.join(' '));
+      check('S2 模型变更换了新进程', iM2.pid !== s.inits[0].pid, `${s.inits[0].pid} → ${iM2.pid}`);
+
+      // 额外参数变更（无害标记，mock 忽略但 argv 可见）
+      await postChat(c2, 'M3', { permissionMode: 'bypassPermissions', model: 'sonnet', extraArgs: '--mock-marker-xyz' });
+      await waitFor(() => s.results >= 3, 15000, 'S2 M3');
+      const iM3 = s.inits[s.inits.length - 1];
+      check('S2 额外参数变更后 argv 含标记', iM3.argv.includes('--mock-marker-xyz'), iM3.argv.join(' '));
+
+      // 配置不变 → 复用同一进程
+      await postChat(c2, 'M4', { permissionMode: 'bypassPermissions', model: 'sonnet', extraArgs: '--mock-marker-xyz' });
+      await waitFor(() => s.results >= 4, 15000, 'S2 M4');
+      const iM4 = s.inits[s.inits.length - 1];
+      check('S2 配置不变复用同一进程（pid 相同）', iM4.pid === iM3.pid, `${iM3.pid} vs ${iM4.pid}`);
       s.close();
     }
 
-    /* ================= 场景 3：生成中改配置 → 不重启/不重发/不提前应用 ================= */
+    /* ================= 场景 3：生成中改配置 → 明确拒绝，不偷跑 ================= */
     {
-      const c3 = 'cfg-busy-' + Date.now();
+      const c3 = 'busy-' + Date.now();
       const s = openChatStream(c3);
-      await postChat(c3, '第一轮（慢）', { permissionMode: 'bypassPermissions' });
-      await waitFor(() => s.text.length > 0, 10000, 'cfg-busy 开始流式输出');
-      // 生成中切换权限并发第二条消息
-      await postChat(c3, '第二条（排队）', { permissionMode: 'plan' });
-      await sleep(400);
-      check('场景3 生成中不重启进程（无 exit）', s.exits.length === 0, `exits=${s.exits.length}`);
-      check('场景3 生成中不提前完成（result 仍只有 0/1 轮中）', s.results <= 1, `results=${s.results}`);
-      check('场景3 收到排队提示', s.notices.some((n) => n.includes('配置已变更')), s.notices.join('|') || '(无 notice)');
+      await postChat(c3, 'B1-慢消息', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.text.length > 0, 10000, 'S3 开始流式');
 
-      await waitFor(() => s.results >= 2, 20000, 'cfg-busy 第二轮 result');
-      const pids = s.inits.map((i) => i.pid);
-      check('场景3 两轮结果都到达（无重复无丢失）', s.results === 2, `results=${s.results}`);
-      check('场景3 第二条在新进程跑（重启发生在两轮之间）', pids.length === 2 && pids[0] !== pids[1], pids.join(' → '));
-      const argv2 = (s.inits[1] && s.inits[1].argv) || [];
-      check('场景3 第二条用新权限 plan', argv2.includes('--permission-mode') && argv2[argv2.indexOf('--permission-mode') + 1] === 'plan', argv2.join(' '));
+      const rej = await postChat(c3, 'B2-应被拒', { permissionMode: 'plan' });
+      check('S3 忙时改配置返回 409', rej.status === 409, `HTTP ${rej.status}`);
+      check('S3 拒绝原因明确', /稍后重发|未执行/.test(rej.body.error || ''), rej.body.error || '');
+
+      await waitFor(() => s.results >= 1, 15000, 'S3 第一轮完成');
+      await sleep(1500); // 等一拍，确认被拒消息没有被偷偷执行
+      const log = logSince(null).filter((r) => r.event === 'msg');
+      check('S3 被拒消息从未进入任何进程', !log.some((r) => r.text === 'B2-应被拒'), `msg 记录 ${log.length} 条`);
+      check('S3 原消息正常完成', s.results === 1 && s.resultTexts[0].length > 0, `results=${s.results}`);
+
+      // 空闲后重发 → 正常走重启路径
+      await postChat(c3, 'B3-重发', { permissionMode: 'plan' });
+      await waitFor(() => s.results >= 2, 15000, 'S3 重发完成');
+      const iLast = s.inits[s.inits.length - 1];
+      check('S3 重发后新进程带 plan', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
       s.close();
     }
 
-    /* ================= 场景 4：重启失败有错误反馈，状态不卡死 ================= */
+    /* ================= 场景 3b：生成中配置不变 → 透传（claude 自带排队） ================= */
     {
-      const c4 = 'cfg-fail-' + Date.now();
+      const c3b = 'busy-same-' + Date.now();
+      const s = openChatStream(c3b);
+      await postChat(c3b, 'BS1', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.text.length > 0, 10000, 'S3b 开始流式');
+      const ok = await postChat(c3b, 'BS2', { permissionMode: 'bypassPermissions' });
+      check('S3b 忙时同配置正常受理', ok.status === 200, `HTTP ${ok.status}`);
+      await waitFor(() => s.results >= 2, 20000, 'S3b 两轮完成');
+      check('S3b 同一进程处理两条消息（无重启）', s.inits.length >= 2 && s.inits[0].pid === s.inits[1].pid && s.exits.length === 0, `pid=${s.inits[0]?.pid}`);
+      s.close();
+    }
+
+    /* ================= 场景 4：重启失败 → 明确错误原因 ================= */
+    {
+      const c4 = 'fail-' + Date.now();
       const s = openChatStream(c4);
-      await postChat(c4, '第一轮', { permissionMode: 'bypassPermissions' });
-      await waitFor(() => s.results >= 1, 15000, 'cfg-fail 第一轮');
-      // extraArgs 变更触发重启；--mock-fail 让新进程启动即退出
-      await postChat(c4, '第二轮', { permissionMode: 'bypassPermissions', extraArgs: '--mock-fail' });
-      await waitFor(() => s.exits.some((e) => e.code === 1), 10000, 'cfg-fail 新进程退出');
-      await waitFor(() => s.states.includes('error'), 5000, 'cfg-fail 状态变 error');
-      check('场景4 新进程启动失败有 exit(code=1) 事件', s.exits.some((e) => e.code === 1), JSON.stringify(s.exits));
-      check('场景4 状态进入 error（不卡在生成中）', s.states.includes('error') && !s.states[s.states.length - 1].match(/running|starting/), s.states.join(' → '));
+      await postChat(c4, 'F1', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.results >= 1, 15000, 'S4 第一轮');
+      await postChat(c4, 'F2', { permissionMode: 'bypassPermissions', extraArgs: '--mock-fail' });
+      await waitFor(() => s.errors.length > 0, 10000, 'S4 错误事件');
+      check('S4 错误事件带具体原因（stderr 尾部）', s.errors.some((e) => e.includes('故意启动失败')), s.errors.join(' | '));
+      check('S4 明确本次消息未完成', s.errors.some((e) => e.includes('未能完成')), s.errors.join(' | '));
+      check('S4 状态进入 error 不卡死', s.states.includes('error'), s.states.join(' → '));
+      check('S4 没有产生第二轮 result', s.results === 1, `results=${s.results}`);
+      s.close();
+    }
+
+    /* ================= 场景 5：旧进程延迟退出 → 不双开 + 迟到输出隔离 ================= */
+    {
+      const c5 = 'hang-' + Date.now();
+      const s = openChatStream(c5);
+      await postChat(c5, 'H1', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' });
+      await waitFor(() => s.results >= 1, 15000, 'S5 第一轮');
+
+      const startsBefore = readMockLog().filter((r) => r.event === 'start').length;
+      await postChat(c5, 'H2', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' });
+      await sleep(1000); // SIGTERM 被忽略期间（< 2s SIGKILL 兜底）
+      const startsMid = readMockLog().filter((r) => r.event === 'start').length;
+      check('S5 旧进程未退出前不起第二个进程', startsMid === startsBefore, `starts ${startsBefore} → ${startsMid}`);
+      check('S5 旧进程迟到的 result 被隔离', !s.resultTexts.includes('迟到输出'), `resultTexts=${s.resultTexts.length} 条`);
+
+      await waitFor(() => s.results >= 2, 20000, 'S5 第二轮完成（SIGKILL 后重启）');
+      const iLast = s.inits[s.inits.length - 1];
+      check('S5 SIGKILL 兜底后重启成功且用新配置', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
+      // 时序证据：SIGTERM 旧进程 →（等待约 2s 终止失败 → SIGKILL → exit）→ 才启动新进程
+      const sig1 = readMockLog().find((r) => r.event === 'sigterm' && r.pid === s.inits[0].pid);
+      const start2 = readMockLog().find((r) => r.event === 'start' && r.pid === iLast.pid);
+      check('S5 顺序：sigterm1 →(等旧进程终止)→ start2', !!sig1 && !!start2 && start2.t - sig1.t >= 1500, `Δt=${sig1 && start2 ? start2.t - sig1.t : '?'}ms`);
+      s.close();
+    }
+
+    /* ================= 场景 6：重启等待期间停止 → 不会随后自动启动 ================= */
+    {
+      const c6 = 'stop-' + Date.now();
+      const s = openChatStream(c6);
+      await postChat(c6, 'S61', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' });
+      await waitFor(() => s.results >= 1, 15000, 'S6 第一轮');
+
+      const startsBefore = readMockLog().filter((r) => r.event === 'start').length;
+      await postChat(c6, 'S62', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' }); // 触发重启（旧进程挂住）
+      await sleep(500);
+      await fetch(`${BASE}/api/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ chatId: c6 }),
+      });
+      check('S6 停止有明确提示', await waitFor(() => s.notices.some((n) => n.includes('取消')), 5000, 'S6 取消提示'), s.notices.join(' | '));
+
+      await sleep(5000); // 远超 2s SIGKILL 兜底定时器
+      const starts = readMockLog().filter((r) => r.event === 'start').length;
+      check('S6 停止后不再自动启动新进程', starts === startsBefore, `starts ${startsBefore} → ${starts}`);
+      check('S6 排队消息未执行', !readMockLog().some((r) => r.event === 'msg' && r.text === 'S62'), '');
+      check('S6 状态回到 idle', s.states[s.states.length - 1] === 'idle', s.states.join(' → '));
       s.close();
     }
 
     /* ================= 空闲回收 & resume ================= */
     {
-      const c5 = 'reap-' + Date.now();
-      const s = openChatStream(c5);
-      await postChat(c5, '第一轮', { permissionMode: 'bypassPermissions' });
+      const c7 = 'reap-' + Date.now();
+      const s = openChatStream(c7);
+      await postChat(c7, 'R1', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.results >= 1, 15000, 'reap 第一轮');
       check('流式增量有内容', s.text.length > 20, `${s.text.length} 字符`);
       await waitFor(() => s.exits.length >= 1, (IDLE_SEC + 6) * 1000, '空闲回收');
       check('空闲超时后进程被回收', s.exits.length >= 1, `exits=${s.exits.length}`);
-      await postChat(c5, '第二轮', { permissionMode: 'bypassPermissions' });
+      await postChat(c7, 'R2', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.results >= 2, 15000, 'reap 第二轮');
       check('回收后自动 --resume 恢复', s.inits.length === 2 && s.results === 2, `inits=${s.inits.length} results=${s.results}`);
       check('会话 ID 保持一致', s.inits[0].session_id === s.inits[1].session_id, String(s.inits[1]?.session_id).slice(0, 8));
@@ -235,9 +353,9 @@ async function main() {
         }
       })();
       await sleep(200);
-      const c6 = 'push-' + Date.now();
-      const s = openChatStream(c6);
-      await postChat(c6, '触发推送', { permissionMode: 'bypassPermissions' });
+      const c8 = 'push-' + Date.now();
+      const s = openChatStream(c8);
+      await postChat(c8, 'PU1', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.results >= 1, 15000, 'push result');
       await waitFor(() => sessionsChanged >= 1, 5000, 'sessions-changed');
       check('会话列表变化推送', sessionsChanged >= 1, `收到 ${sessionsChanged} 次`);
@@ -247,7 +365,12 @@ async function main() {
     }
   } finally {
     srv.kill();
-    fs.rmSync(FAKE_CLAUDE_HOME, { recursive: true, force: true });
+    // 残留 mock 进程（hang-exit 的忽略 SIGTERM）清掉再删临时目录，避免 rmSync 竞争
+    try { spawn('pkill', ['-9', '-f', 'mock-claude.js'], { stdio: 'ignore' }); } catch { /* ignore */ }
+    await sleep(500);
+    for (let i = 0; i < 5; i++) {
+      try { fs.rmSync(TMP, { recursive: true, force: true }); break; } catch { await sleep(300); }
+    }
   }
 
   const failed = results.filter((r) => !r.ok).length;

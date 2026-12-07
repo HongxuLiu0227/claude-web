@@ -70,6 +70,7 @@ export async function openSession(s: { id: string; cwd?: string }) {
       cost: 0,
       status: 'idle',
       runningInfo: null,
+      modeUserSet: false, // 切换会话：跟随该会话进程的实际配置（下次 state 广播同步）
       messages: assignKeys(items),
       histSig: historySig(items),
       hint: { text: '', isErr: false },
@@ -128,6 +129,7 @@ export function startNewChat(cwdRaw: string) {
     cost: 0,
     status: 'idle',
     runningInfo: null,
+    modeUserSet: false, // 新对话：用默认权限（state 广播会再同步一次）
     messages: [],
     histSig: '',
     newChatOpen: false,

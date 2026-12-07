@@ -76,7 +76,8 @@ export function TopBar() {
         <Select
           value={mode}
           onValueChange={(v) => {
-            setState({ mode: v });
+            // modeUserSet：用户显式选择后，state 广播不再覆盖（广播的是进程实际配置）
+            setState({ mode: v, modeUserSet: true });
             persist();
             setHint('权限模式已切换，下一条消息生效');
           }}

@@ -5,7 +5,7 @@
  *  - parent_tool_use_id 非空的子 agent（Task）消息不进主界面
  *  - tool_result 按 tool_use_id 回写卡片（toolBlocks 全局索引，跨回合有效）
  */
-import { api, sseUrl } from './api';
+import { api, ApiError, sseUrl } from './api';
 import { getState, nextKey, setState } from './store';
 import type { Block, Msg } from './types';
 import { persist, scheduleRefreshSessions, setHint } from './sessions';
@@ -297,7 +297,11 @@ export function connectChatSSE(): Promise<void> {
             status: (msg.status as 'idle') || 'idle',
             cost: typeof msg.cost === 'number' ? msg.cost : getState().cost,
             sessionId: (msg.sessionId as string) ?? getState().sessionId,
-            mode: (msg.permissionMode as string) || getState().mode,
+            // 服务端广播的是进程实际启动配置；用户显式选择过的模式不覆盖，
+            // 否则「生成中切 plan → 回合结束 → 旧状态回弹」会吞掉用户选择
+            mode: msg.permissionMode && !getState().modeUserSet
+              ? (msg.permissionMode as string)
+              : getState().mode,
             modelId: (msg.model as string) || getState().modelId,
           });
           break;
@@ -344,8 +348,9 @@ export async function send(text: string) {
   if (!text.trim() || st.status === 'running') return;
   if (!st.chatId || !st.cwd) { setState({ newChatOpen: true }); return; }
 
+  const userMsg: Msg = { key: nextKey(), role: 'user', blocks: [{ type: 'text', text }] };
   setState({
-    messages: [...st.messages, { key: nextKey(), role: 'user', blocks: [{ type: 'text', text }] }],
+    messages: [...st.messages, userMsg],
     status: 'running',
     hint: { text: '', isErr: false },
   });
@@ -369,7 +374,14 @@ export async function send(text: string) {
       }),
     });
   } catch (e) {
-    appendNotice('发送失败：' + (e as Error).message, true);
+    const err = e as ApiError;
+    if (err.status === 409) {
+      // 服务端忙且配置变更被拒：撤回乐观消息，提示稍后重发；不影响进行中的回合
+      setState({ messages: getState().messages.filter((m) => m.key !== userMsg.key) });
+      appendNotice(err.message, true);
+      return;
+    }
+    appendNotice('发送失败：' + err.message, true);
     setState({ status: 'error' });
     finishTurn(null);
   }

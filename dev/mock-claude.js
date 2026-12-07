@@ -1,6 +1,14 @@
-/* 协议 mock：不调用 API，按 claude stream-json 的形状输出事件，用于本地联调 */
+/* 协议 mock：不调用 API，按 claude stream-json 的形状输出事件，用于本地联调
+ *
+ * 测试增强：
+ *  - MOCK_LOG 环境变量：追加 JSONL 进程记录 {t,pid,event,argv?/text?}，
+ *    供测试断言进程启动/退出/收到消息的顺序与次数
+ *  - --mock-fail：启动即 stderr + 退出码 1（重启失败场景）
+ *  - --mock-hang-exit：忽略 SIGTERM 并输出一条迟到的 result（延迟退出 + 迟到输出隔离场景）
+ */
 'use strict';
 const crypto = require('crypto');
+const fs = require('fs');
 const readline = require('readline');
 
 // 让 `--version` 探针也能正常返回（否则自检/界面会显示“未检测到”）
@@ -13,6 +21,30 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
 if (process.argv.includes('--mock-fail')) {
   process.stderr.write('mock: 故意启动失败\n');
   process.exit(1);
+}
+
+const HANG_EXIT = process.argv.includes('--mock-hang-exit');
+
+const LOG = process.env.MOCK_LOG;
+function logRec(o) {
+  if (!LOG) return;
+  try { fs.appendFileSync(LOG, JSON.stringify({ t: Date.now(), pid: process.pid, ...o }) + '\n'); } catch { /* ignore */ }
+}
+logRec({ event: 'start', argv: process.argv.slice(2) });
+process.on('exit', () => logRec({ event: 'exit' }));
+
+if (HANG_EXIT) {
+  // 挂住事件循环：stdin 关闭也不会自然退出，只能等 SIGKILL
+  setInterval(() => { /* keep alive */ }, 60000);
+  process.on('SIGTERM', () => {
+    logRec({ event: 'sigterm' });
+    // 迟到输出：已被服务端标记退役的进程，其 stdout 必须被隔离，不能影响当前状态
+    emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, num_turns: 1, result: '迟到输出', session_id: SESSION, total_cost_usd: 0 });
+    logRec({ event: 'late-result' });
+  });
+} else {
+  // 记录信号并优雅退出（保证 exit 记录一定写入，供时序断言）
+  process.on('SIGTERM', () => { logRec({ event: 'sigterm' }); process.exit(0); });
 }
 
 const SESSION = process.argv.includes('--resume')
@@ -147,6 +179,7 @@ rl.on('line', (line) => {
   }
   if (o.type === 'user') {
     const text = (o.message && o.message.content && o.message.content[0] && o.message.content[0].text) || '';
+    logRec({ event: 'msg', text });
     turn(text).catch((e) => { process.stderr.write('mock error: ' + e.message + '\n'); });
   }
 });

@@ -23,7 +23,7 @@ const {
 const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
 const {
   CLAUDE_BIN, probeVersion, chats, getChat, sendToChat, stopChat,
-  shutdownAll, log,
+  cancelRestart, shutdownAll, log,
 } = require('./claude');
 const { globalClients, sseSend, sseHeaders, heartbeat } = require('./sse');
 const auth = require('./auth');
@@ -151,8 +151,9 @@ app.post('/api/chat', (req, res) => {
     return res.status(400).json({ error: '工作目录不存在：' + (chat.cwd || '(空)') });
   }
 
-  const ok = sendToChat(chat, String(body.text || ''));
-  res.json({ ok, sessionId: chat.sessionId, cwd: chat.cwd });
+  const r = sendToChat(chat, String(body.text || ''));
+  if (r && r.ok === false) return res.status(409).json({ error: r.reason });
+  res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
 });
 
 /* --- 停止 --- */
@@ -162,10 +163,13 @@ app.post('/api/stop', (req, res) => {
   res.json({ ok: true });
 });
 
-/* --- 关闭会话（释放子进程） --- */
+/* --- 关闭会话（释放子进程，取消待执行的重启与定时器） --- */
 app.post('/api/close', (req, res) => {
   const chat = chats.get((req.body || {}).chatId);
   if (chat) {
+    cancelRestart(chat);
+    if (chat.idleTimer) { clearTimeout(chat.idleTimer); chat.idleTimer = null; }
+    if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
     try { chat.proc && chat.proc.stdin.end(); } catch { /* ignore */ }
     try { chat.proc && chat.proc.kill(); } catch { /* ignore */ }
     chats.delete(chat.id);

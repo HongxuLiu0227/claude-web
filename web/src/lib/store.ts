@@ -32,7 +32,8 @@ interface Store {
   status: Status;
   cost: number;
   modelId: string; // 服务端实际返回的模型
-  mode: string; // 权限模式
+  mode: string; // 权限模式（用户的选择）
+  modeUserSet: boolean; // 用户显式选过：state 广播不得覆盖（服务端广播的是进程实际配置）
   settings: Settings;
   sessions: SessionMeta[];
   sessionsLoaded: boolean;
@@ -60,6 +61,7 @@ export const useStore = create<Store>(() => {
     cost: 0,
     modelId: '',
     mode: settings.defPerm || 'bypassPermissions',
+    modeUserSet: false,
     settings,
     sessions: [],
     sessionsLoaded: false,
