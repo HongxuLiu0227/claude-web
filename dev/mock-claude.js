@@ -9,6 +9,12 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
+// 故意启动失败模式：供测试「重启失败」场景（stderr + 非零退出）
+if (process.argv.includes('--mock-fail')) {
+  process.stderr.write('mock: 故意启动失败\n');
+  process.exit(1);
+}
+
 const SESSION = process.argv.includes('--resume')
   ? process.argv[process.argv.indexOf('--resume') + 1]
   : crypto.randomUUID();
@@ -23,6 +29,8 @@ function init() {
     tools: ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Task', 'WebFetch'],
     mcp_servers: [], model: 'mock-model', permissionMode: 'bypassPermissions',
     apiKeySource: 'none', claude_code_version: 'mock-1.0', uuid: crypto.randomUUID(),
+    // mock 附加字段：供测试断言实际启动参数与进程身份
+    argv: process.argv.slice(2), pid: process.pid,
   });
 }
 
