@@ -6,7 +6,7 @@ import { initTheme } from '@/lib/theme';
 import { LS, setState, useStore } from '@/lib/store';
 import type { BootInfo } from '@/lib/types';
 import { loadSessions, openSession, setHint } from '@/lib/sessions';
-import { closeChatSSE } from '@/lib/stream';
+import { closeChatSSE, send } from '@/lib/stream';
 import { connectGlobalEvents } from '@/lib/globalevents';
 import { Sidebar } from '@/components/Sidebar';
 import { TopBar } from '@/components/TopBar';
@@ -58,6 +58,9 @@ function boot() {
 function getDefaultPerm() {
   return useStore.getState().settings.defPerm || 'bypassPermissions';
 }
+
+/* 调试/自动化测试钩子（纯本机工具，页面本来就只服务 127.0.0.1） */
+(window as unknown as Record<string, unknown>).__cw = { useStore, send };
 
 export default function App() {
   useEffect(boot, []);

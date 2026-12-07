@@ -25,6 +25,10 @@ if (process.argv.includes('--mock-fail')) {
 
 const HANG_EXIT = process.argv.includes('--mock-hang-exit');
 
+// --mock-delay=NNNN：每轮回复前额外等待 N 毫秒（可控时序，供忙时/竞态测试用）
+const DELAY_ARG = process.argv.find((a) => a.startsWith('--mock-delay='));
+const TURN_DELAY = DELAY_ARG ? Number(DELAY_ARG.split('=')[1]) || 0 : 0;
+
 const LOG = process.env.MOCK_LOG;
 function logRec(o) {
   if (!LOG) return;
@@ -117,6 +121,7 @@ console.log(x); // 2
 需要我继续做点什么吗？`;
 
 async function turn(text) {
+  if (TURN_DELAY) await sleep(TURN_DELAY);
   init();
   const msgId = 'msg_' + crypto.randomUUID().slice(0, 8);
   emit({ type: 'stream_event', session_id: SESSION, event: { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: 'mock-model', content: [] } } });

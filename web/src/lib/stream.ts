@@ -6,7 +6,7 @@
  *  - tool_result 按 tool_use_id 回写卡片（toolBlocks 全局索引，跨回合有效）
  */
 import { api, ApiError, sseUrl } from './api';
-import { getState, nextKey, setState } from './store';
+import { getState, nextKey, setState, useStore } from './store';
 import type { Block, Msg } from './types';
 import { persist, scheduleRefreshSessions, setHint } from './sessions';
 
@@ -345,45 +345,60 @@ export function connectChatSSE(): Promise<void> {
 /* ---- 发送 / 停止 ---- */
 export async function send(text: string) {
   const st = getState();
-  if (!text.trim() || st.status === 'running') return;
+  if (!text.trim() || st.status === 'running' || st.status === 'starting') return;
   if (!st.chatId || !st.cwd) { setState({ newChatOpen: true }); return; }
+
+  /* 发送开始时固定目标与配置（快照）：await 期间切换会话也不能把消息改投到别处 */
+  const req = {
+    chatId: st.chatId,
+    cwd: st.cwd,
+    text,
+    sessionId: st.sessionId || undefined,
+    permissionMode: st.mode,
+    model: st.settings.model,
+    extraArgs: st.settings.extra,
+  };
 
   const userMsg: Msg = { key: nextKey(), role: 'user', blocks: [{ type: 'text', text }] };
   setState({
     messages: [...st.messages, userMsg],
     status: 'running',
     hint: { text: '', isErr: false },
+    draft: '',
   });
   persist();
 
   await connectChatSSE();
 
+  /* 撤回辅助：移除乐观气泡并把原文还给输入框（不清空却不给原文，用户就没法重发） */
+  const rollback = (notice: string) => {
+    useStore.setState((s) => ({
+      messages: s.messages.filter((m) => m.key !== userMsg.key),
+      draft: text,
+    }));
+    appendNotice(notice, true);
+  };
+
+  if (getState().chatId !== req.chatId) {
+    // 等待连接期间切换了会话：不投送，原文还原
+    rollback('已切换会话，消息未发送，原文已还原到输入框');
+    return;
+  }
+
   try {
-    const cur = getState();
     await api('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chatId: cur.chatId,
-        cwd: cur.cwd,
-        text,
-        sessionId: cur.sessionId || undefined,
-        permissionMode: cur.mode,
-        model: cur.settings.model,
-        extraArgs: cur.settings.extra,
-      }),
+      body: JSON.stringify(req),
     });
   } catch (e) {
     const err = e as ApiError;
-    if (err.status === 409) {
-      // 服务端忙且配置变更被拒：撤回乐观消息，提示稍后重发；不影响进行中的回合
-      setState({ messages: getState().messages.filter((m) => m.key !== userMsg.key) });
-      appendNotice(err.message, true);
-      return;
+    rollback(err.status === 409 ? err.message : '发送失败：' + err.message);
+    if (err.status !== 409) {
+      // 409 是「服务端正忙」的明确拒绝，不影响进行中的回合；其他错误才置 error
+      setState({ status: 'error' });
+      finishTurn(null);
     }
-    appendNotice('发送失败：' + err.message, true);
-    setState({ status: 'error' });
-    finishTurn(null);
   }
 }
 

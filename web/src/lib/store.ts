@@ -46,6 +46,7 @@ interface Store {
   settingsOpen: boolean;
   runningInfo: { startedAt: number; thinkingTokens: number } | null;
   theme: 'light' | 'dark';
+  draft: string; // 输入框草稿（发送被拒/失败时原文恢复到这里供重发）
 }
 
 const defaultSettings: Settings = { model: '', extra: '', defPerm: 'bypassPermissions' };
@@ -74,6 +75,7 @@ export const useStore = create<Store>(() => {
     settingsOpen: false,
     runningInfo: null,
     theme: 'dark',
+    draft: '',
   };
 });
 

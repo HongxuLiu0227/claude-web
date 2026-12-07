@@ -22,10 +22,10 @@ const {
 } = require('./config');
 const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
 const {
-  CLAUDE_BIN, probeVersion, chats, getChat, sendToChat, stopChat,
-  cancelRestart, shutdownAll, log,
+  CLAUDE_BIN, probeVersion, chats, getChat, submitMessage, stopChat,
+  terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
-const { globalClients, sseSend, sseHeaders, heartbeat } = require('./sse');
+const { globalClients, sseHeaders, heartbeat } = require('./sse');
 const auth = require('./auth');
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
@@ -119,14 +119,7 @@ app.get('/api/events', (req, res) => {
 
   sseHeaders(res);
   chat.clients.add(res);
-  sseSend(chat, 'state', {
-    status: chat.status,
-    sessionId: chat.sessionId,
-    cwd: chat.cwd,
-    cost: chat.cost,
-    permissionMode: chat.permissionMode,
-    model: chat.modelInfo ? chat.modelInfo.id : chat.model,
-  });
+  broadcastState(chat); // 首帧与后续广播同一语义：报告进程的实际运行配置
   const hb = heartbeat(res);
   req.on('close', () => {
     clearInterval(hb);
@@ -134,24 +127,31 @@ app.get('/api/events', (req, res) => {
   });
 });
 
-/* --- 发送消息 --- */
+/* --- 发送消息 ---
+ * 准入原则：先构造本次请求并检查是否可接受，通过前不更新 chat 的权限/模型/额外参数。 */
 app.post('/api/chat', (req, res) => {
   const body = req.body || {};
   const chatId = body.chatId;
   if (!chatId) return res.status(400).json({ error: 'missing chatId' });
   const chat = getChat(chatId, body.cwd);
 
-  if (body.cwd && !chat.proc) chat.cwd = body.cwd;
-  if (body.permissionMode && PERMISSION_MODES.includes(body.permissionMode)) chat.permissionMode = body.permissionMode;
-  if (typeof body.model === 'string') chat.model = body.model.trim();
-  if (typeof body.extraArgs === 'string') chat.extraArgs = body.extraArgs;
-  if (body.sessionId && !chat.sessionId && !chat.proc) chat.sessionId = body.sessionId;
+  const msg = {
+    text: String(body.text || ''),
+    cwd: typeof body.cwd === 'string' ? body.cwd : '',
+    sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
+    permissionMode: PERMISSION_MODES.includes(body.permissionMode) ? body.permissionMode : chat.permissionMode,
+    model: typeof body.model === 'string' ? body.model.trim() : chat.model,
+    extraArgs: typeof body.extraArgs === 'string' ? body.extraArgs : chat.extraArgs,
+  };
 
-  if (!chat.cwd || !exists(chat.cwd)) {
-    return res.status(400).json({ error: '工作目录不存在：' + (chat.cwd || '(空)') });
+  // cwd 只在新会话（无进程）时可由请求指定；已有进程/清理中的会话沿用 chat.cwd
+  const targetCwd = (msg.cwd && !chat.proc) ? msg.cwd : chat.cwd;
+  if (!targetCwd || !exists(targetCwd)) {
+    return res.status(400).json({ error: '工作目录不存在：' + (targetCwd || '(空)') });
   }
+  msg.cwd = targetCwd;
 
-  const r = sendToChat(chat, String(body.text || ''));
+  const r = submitMessage(chat, msg);
   if (r && r.ok === false) return res.status(409).json({ error: r.reason });
   res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
 });
@@ -163,15 +163,11 @@ app.post('/api/stop', (req, res) => {
   res.json({ ok: true });
 });
 
-/* --- 关闭会话（释放子进程，取消待执行的重启与定时器） --- */
+/* --- 关闭会话（取消待执行重启与定时器，终止进程） --- */
 app.post('/api/close', (req, res) => {
   const chat = chats.get((req.body || {}).chatId);
   if (chat) {
-    cancelRestart(chat);
-    if (chat.idleTimer) { clearTimeout(chat.idleTimer); chat.idleTimer = null; }
-    if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
-    try { chat.proc && chat.proc.stdin.end(); } catch { /* ignore */ }
-    try { chat.proc && chat.proc.kill(); } catch { /* ignore */ }
+    terminateChat(chat);
     chats.delete(chat.id);
   }
   res.json({ ok: true });

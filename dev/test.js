@@ -63,6 +63,11 @@ function logSince(marker) {
   return i < 0 ? [] : all.slice(i);
 }
 
+/* 进程是否存活（SIGKILL 杀死的进程 mock 写不出 exit 记录，只能这样探活） */
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
 /* 打开一个 chat 的 SSE 流，返回事件收集器 */
 function openChatStream(chatId) {
   const seen = {
@@ -72,6 +77,7 @@ function openChatStream(chatId) {
     exits: [],
     notices: [],
     states: [],
+    perms: [],        // state 帧里的 permissionMode（首帧与后续一致性的断言依据）
     errors: [],
     text: '',
     close: null,
@@ -92,7 +98,7 @@ function openChatStream(chatId) {
         const line = chunk.split('\n').find((l) => l.startsWith('data: '));
         if (!line) continue;
         const m = JSON.parse(line.slice(6));
-        if (m.k === 'state') seen.states.push(m.status);
+        if (m.k === 'state') { seen.states.push(m.status); seen.perms.push(m.permissionMode); }
         else if (m.k === 'error') seen.errors.push(m.text);
         else if (m.k === 'exit') seen.exits.push(m);
         else if (m.k === 'notice') seen.notices.push(m.text);
@@ -219,6 +225,27 @@ async function main() {
       s.close();
     }
 
+    /* ================= 场景 2b：重启等待期间追加请求 → 拒绝，B 用自己的配置只执行一次 ================= */
+    {
+      const c = 'rw-' + Date.now();
+      const s = openChatStream(c);
+      await postChat(c, 'RW-A', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' });
+      await waitFor(() => s.results >= 1, 15000, 'S2b 第一轮');
+
+      await postChat(c, 'RW-B', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' }); // 触发重启（旧进程挂住）
+      await sleep(400);
+      const rej = await postChat(c, 'RW-C', { permissionMode: 'bypassPermissions' });      // 重启等待中追加
+      check('S2b 重启等待中追加请求被拒（409）', rej.status === 409, `HTTP ${rej.status}`);
+
+      await waitFor(() => s.results >= 2, 20000, 'S2b 第二轮完成');
+      const log = readMockLog().filter((r) => r.event === 'msg' && String(r.text).startsWith('RW-'));
+      check('S2b B 只执行一次，C 从未执行', log.filter((r) => r.text === 'RW-B').length === 1 && !log.some((r) => r.text === 'RW-C'),
+        JSON.stringify(log.map((r) => r.text)));
+      const iLast = s.inits[s.inits.length - 1];
+      check('S2b 被拒的 C 没有覆盖 B 的配置（B 用 plan 跑）', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
+      s.close();
+    }
+
     /* ================= 场景 3：生成中改配置 → 明确拒绝，不偷跑 ================= */
     {
       const c3 = 'busy-' + Date.now();
@@ -244,16 +271,18 @@ async function main() {
       s.close();
     }
 
-    /* ================= 场景 3b：生成中配置不变 → 透传（claude 自带排队） ================= */
+    /* ================= 场景 3b：生成中配置相同 → 同样明确拒绝（统一准入） ================= */
     {
       const c3b = 'busy-same-' + Date.now();
       const s = openChatStream(c3b);
       await postChat(c3b, 'BS1', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.text.length > 0, 10000, 'S3b 开始流式');
-      const ok = await postChat(c3b, 'BS2', { permissionMode: 'bypassPermissions' });
-      check('S3b 忙时同配置正常受理', ok.status === 200, `HTTP ${ok.status}`);
-      await waitFor(() => s.results >= 2, 20000, 'S3b 两轮完成');
-      check('S3b 同一进程处理两条消息（无重启）', s.inits.length >= 2 && s.inits[0].pid === s.inits[1].pid && s.exits.length === 0, `pid=${s.inits[0]?.pid}`);
+      const rej = await postChat(c3b, 'BS2', { permissionMode: 'bypassPermissions' });
+      check('S3b 忙时同配置也被拒（409）', rej.status === 409, `HTTP ${rej.status}`);
+      await waitFor(() => s.results >= 1, 15000, 'S3b 第一轮完成');
+      await sleep(1500);
+      check('S3b 被拒消息从未进入进程', !readMockLog().some((r) => r.event === 'msg' && r.text === 'BS2'), '');
+      check('S3b 原消息正常完成且无重启', s.results === 1 && s.exits.length === 0, `results=${s.results} exits=${s.exits.length}`);
       s.close();
     }
 
@@ -268,7 +297,8 @@ async function main() {
       check('S4 错误事件带具体原因（stderr 尾部）', s.errors.some((e) => e.includes('故意启动失败')), s.errors.join(' | '));
       check('S4 明确本次消息未完成', s.errors.some((e) => e.includes('未能完成')), s.errors.join(' | '));
       check('S4 状态进入 error 不卡死', s.states.includes('error'), s.states.join(' → '));
-      check('S4 没有产生第二轮 result', s.results === 1, `results=${s.results}`);
+      await sleep(2500); // 等一拍：确认失败的待发送请求不会被稍后偷偷执行
+      check('S4 没有产生第二轮 result（失败消息不偷跑）', s.results === 1, `results=${s.results}`);
       s.close();
     }
 
@@ -318,7 +348,32 @@ async function main() {
       check('S6 停止后不再自动启动新进程', starts === startsBefore, `starts ${startsBefore} → ${starts}`);
       check('S6 排队消息未执行', !readMockLog().some((r) => r.event === 'msg' && r.text === 'S62'), '');
       check('S6 状态回到 idle', s.states[s.states.length - 1] === 'idle', s.states.join(' → '));
+      // 旧进程确实被清理（SIGKILL 的进程写不出 exit 记录，直接探活）
+      const pid1 = s.inits[0].pid;
+      check('S6 旧进程已退出（探活失败）', !pidAlive(pid1), `pid=${pid1}`);
+      // 清理完成后可以正常下一次发送
+      await postChat(c6, 'S63', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' });
+      await waitFor(() => s.results >= 2, 15000, 'S6 清理后重发完成');
+      check('S6 清理完成后下一次发送正常完成', s.results === 2, `results=${s.results}`);
       s.close();
+    }
+
+    /* ================= 场景 7：SSE 首帧与后续状态一致报告实际运行配置 ================= */
+    {
+      const c9 = 'frame-' + Date.now();
+      const s = openChatStream(c9);
+      await postChat(c9, 'FR1', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' });
+      await waitFor(() => s.results >= 1, 15000, 'S7 第一轮');
+      s.close();
+
+      await postChat(c9, 'FR2', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' }); // 触发重启（旧进程挂住）
+      await sleep(400);
+      const s2 = openChatStream(c9); // 重启等待中的新连接
+      await sleep(700);
+      check('S7 新连接首帧报告进程实际配置（旧进程 bypass）', s2.perms[0] === 'bypassPermissions', s2.perms.join(','));
+      await waitFor(() => s2.results >= 1, 20000, 'S7 重启完成');
+      check('S7 重启后状态帧报告新配置 plan', s2.perms[s2.perms.length - 1] === 'plan', s2.perms.join(','));
+      s2.close();
     }
 
     /* ================= 空闲回收 & resume ================= */

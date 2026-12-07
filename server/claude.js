@@ -180,50 +180,77 @@ function configMatches(chat) {
     && s.extraArgs === chat.extraArgs;
 }
 
-/** 取消待执行的重启（respawn 不再发生）；终止旧进程的定时器继续走完，
- * 保证旧进程被 SIGKILL 清理而不是泄漏。停止/关闭会话/服务退出时调用。 */
+/** 取消待执行的重启 respawn（代际失效）；旧进程的终止定时器不受影响，
+ * 仍会把旧进程可靠清理掉（SIGTERM → SIGKILL 兜底）。停止/关闭会话/服务退出时调用。
+ * 注意：不重置 restarting——旧进程退出前的清理期内，发送仍被准入层拒绝。 */
 function cancelRestart(chat) {
-  chat.restartGen++; // 代际失效：restartClaude 的回调检查到后只做清理、不 respawn
-  chat.restarting = false;
+  chat.restartGen++; // 代际失效：restartClaude 的 done() 检查到后只清理、不 respawn
+}
+
+function applyConfig(chat, req) {
+  chat.permissionMode = req.permissionMode;
+  chat.model = req.model;
+  chat.extraArgs = req.extraArgs;
+}
+
+/* 重启时只保留触发本次重启的那条已接受请求，respawn 前把它的配置快照重新应用，
+ * 防止任何路径下被其他配置污染（准入层已拒绝并发请求，这里是双保险）。 */
+function applyPendingConfig(chat) {
+  const req = chat.pending[0];
+  if (req) applyConfig(chat, req);
 }
 
 /** 重启 claude 进程应用新配置。
- * 串行保证：restarting 期间不置空 chat.proc（新消息只排队不另起进程）、
- * 旧进程 exit 后才 respawn；SIGTERM 2s 不退则 SIGKILL，再 2s 仍不退则明确报错——
- * 绝不绕过未终止的旧进程直接起新进程。 */
+ * 串行保证：restarting 期间 chat.proc 仍指向旧进程（新请求被准入层拒绝）、
+ * 旧进程 exit 后才 respawn；SIGTERM 2s 不退则 SIGKILL，再 2s 仍不退则明确失败——
+ * 丢弃待发送请求、代际作废（迟到的 exit 不能再自动执行），绝不绕过未终止的旧进程。 */
 function restartClaude(chat) {
   if (chat.restarting) return; // 串行：已有重启在进行
   const old = chat.proc;
-  if (!old) { if (spawnClaude(chat)) flushPending(chat); return; }
+  if (!old) {
+    applyPendingConfig(chat);
+    if (spawnClaude(chat)) flushPending(chat);
+    return;
+  }
 
   const gen = chat.restartGen + 1;
   chat.restartGen = gen;
   chat.restarting = true;
   chat.ready = false;
-  old._retired = true; // 旧进程的 stdout/stderr/exit/error 全部隔离，迟到事件不再影响状态
+  old._retired = true; // 旧进程的 stdout/stderr/exit/error 全部隔离，也不能再接受消息
   log('restart（启动配置变更）', chat.id, chat.sessionId || '');
 
   const done = (spawnNext) => {
-    if (chat.proc === old) chat.proc = null;
-    if (gen !== chat.restartGen) return; // 已被取消/取代：只清理，不 respawn
-    chat.restarting = false;
     if (chat.restartKillTimer) { clearTimeout(chat.restartKillTimer); chat.restartKillTimer = null; }
     if (chat.restartFailTimer) { clearTimeout(chat.restartFailTimer); chat.restartFailTimer = null; }
-    if (spawnNext && spawnClaude(chat)) flushPending(chat);
+    if (chat.proc === old) chat.proc = null;
+    chat.restarting = false;
+    if (!spawnNext || gen !== chat.restartGen) return; // 已取消/取代：只清理，不 respawn
+    applyPendingConfig(chat);
+    if (spawnClaude(chat)) flushPending(chat);
   };
 
   old.once('exit', () => done(true));
 
+  // 终止定时器以进程身份为准，与重启代际无关——取消重启不取消清理
   chat.restartKillTimer = setTimeout(() => {
-    if (gen !== chat.restartGen) return;
+    if (chat.proc !== old) return; // 已退出（done 处理过）
     log('restart: 旧进程未及时退出，SIGKILL', chat.id);
     try { old.kill('SIGKILL'); } catch { /* ignore */ }
     chat.restartFailTimer = setTimeout(() => {
-      if (gen !== chat.restartGen) return;
+      if (chat.proc !== old) return; // done 已处理
+      // SIGKILL 都等不到退出（POSIX 上不可能，防御性兜底）：
+      // 明确失败、丢弃待发送请求、代际作废，迟到的 exit 不再自动执行
+      chat.restartGen++;
       chat.restarting = false;
-      if (chat.proc === old) chat.proc = null; // 放弃追踪
+      chat.proc = null; // 放弃追踪
+      const dropped = chat.pending.length;
+      chat.pending.length = 0;
       chat.status = 'error';
-      sseSend(chat, 'error', { text: '重启失败：旧 claude 进程无法终止（已尝试 SIGKILL）。本次消息未执行，请重试。' });
+      sseSend(chat, 'error', {
+        text: '重启失败：旧 claude 进程无法终止（已尝试 SIGKILL）。'
+          + (dropped ? '待发送消息未执行，请重试。' : '请重试。'),
+      });
       broadcastState(chat);
     }, 2000);
     if (chat.restartFailTimer.unref) chat.restartFailTimer.unref();
@@ -232,6 +259,23 @@ function restartClaude(chat) {
 
   try { old.stdin.end(); } catch { /* ignore */ }
   try { old.kill(); } catch { /* ignore */ }
+}
+
+/** 终止一个 chat 的进程并取消所有待执行任务（关闭会话 / 服务退出用） */
+function terminateChat(chat) {
+  cancelRestart(chat);
+  clearIdleTimer(chat);
+  if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
+  chat.pending.length = 0;
+  const p = chat.proc;
+  if (!p) return;
+  chat.proc = null;
+  p._retired = true;
+  try { p.stdin.end(); } catch { /* ignore */ }
+  try { p.kill(); } catch { /* ignore */ }
+  // 不响应 SIGTERM 的进程兜底 SIGKILL
+  const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 2000);
+  if (t.unref) t.unref();
 }
 
 function spawnClaude(chat) {
@@ -353,7 +397,7 @@ function onClaudeLine(chat, line) {
     chat.modelInfo = { id: evt.model, tools: (evt.tools || []).length };
     chat.ready = true;
     const queued = chat.pending.splice(0);
-    for (const q of queued) writeUserMessage(chat, q);
+    for (const q of queued) writeUserMessage(chat, q.text);
     if (!queued.length && chat.status === 'starting') chat.status = 'idle';
     broadcastState(chat);
     scheduleIdleReap(chat);
@@ -396,45 +440,54 @@ function writeUserMessage(chat, text) {
 }
 
 /**
+ * 统一发送准入。req = { text, cwd, sessionId, permissionMode, model, extraArgs }。
+ * 规则：先检查可接受，接受后才更新共享状态；拒绝的请求不改动 chat 的任何配置。
+ * 正在生成 / 正在重启 / 正在清理旧进程 → 一律明确拒绝（包括配置相同的请求）。
+ * 被接受的发送绑定不可变的 cwd / 文本 / 权限 / 模型 / 额外参数（pending 里带快照）。
  * @returns {{ok: true} | {ok: false, reason: string}}
- * 配置一致且进程空闲/运行中 → 直接写入（claude CLI 自带消息排队）。
- * 配置不一致：空闲 → 重启后执行；生成中 → 明确拒绝（不排队、不偷偷稍后执行）。
  */
-function sendToChat(chat, text) {
+function submitMessage(chat, req) {
+  if (chat.restarting) {
+    return { ok: false, reason: '正在重启进程应用新配置，本条消息未执行，请稍后重发。' };
+  }
+  if (chat.proc && chat.proc._retired) {
+    return { ok: false, reason: '正在清理旧进程，本条消息未执行，请稍后重试。' };
+  }
+  if (chat.status === 'running') {
+    return { ok: false, reason: '正在生成中，本条消息未执行，请稍后重发。' };
+  }
+
+  // —— 通过准入，以下才允许变更 chat ——
+  applyConfig(chat, req);
+  if (req.cwd && !chat.proc) chat.cwd = req.cwd;
+  if (req.sessionId && !chat.sessionId && !chat.proc) chat.sessionId = req.sessionId;
+
   if (!chat.proc) {
     const p = spawnClaude(chat);
     if (!p) return { ok: false, reason: 'claude 进程启动失败' };
     // 注意：claude 在收到第一条输入前不会输出 init 事件，
     // 所以这里必须立刻把消息写进 stdin（管道负责缓冲），不能等 init。
-    if (chat.ready) writeUserMessage(chat, text);
-    else chat.pending.push(text);
+    chat.pending.push(req);
     flushPending(chat);
     return { ok: true };
   }
-  if (chat.restarting) {
-    // 重启串行：排队等待，重启完成后由新进程 flush；不允许绕过重启另起进程
-    chat.pending.push(text);
-    return { ok: true };
-  }
   if (!configMatches(chat)) {
-    if (chat.status === 'running') {
-      return { ok: false, reason: '正在生成中，配置变更（权限/模型/额外参数）需等本轮结束。本条消息未执行，请稍后重发。' };
-    }
-    chat.pending.push(text);
+    chat.pending.push(req); // 触发重启的请求：唯一保留的排队项
     restartClaude(chat);
     return { ok: true };
   }
-  writeUserMessage(chat, text);
+  writeUserMessage(chat, req.text);
   return { ok: true };
 }
 
 function flushPending(chat) {
   if (!chat.proc) return;
   const queued = chat.pending.splice(0);
-  for (const q of queued) writeUserMessage(chat, q);
+  for (const q of queued) writeUserMessage(chat, q.text);
 }
 
-/** 停止：重启等待中 → 取消重启；否则走 control_request interrupt，2.5s 内没结果再杀进程 */
+/** 停止：重启等待中 → 取消 respawn（旧进程清理继续）；旧进程退役中 → 无可中断；
+ * 否则走 control_request interrupt，2.5s 内没结果再杀进程 */
 function stopChat(chat) {
   if (chat.restarting) {
     cancelRestart(chat);
@@ -445,7 +498,12 @@ function stopChat(chat) {
     broadcastState(chat);
     return;
   }
-  if (!chat.proc) return;
+  if (!chat.proc || chat.proc._retired) {
+    // 旧进程正在清理，没有可中断的回合
+    chat.status = 'idle';
+    broadcastState(chat);
+    return;
+  }
   clearIdleTimer(chat);
   const req = {
     type: 'control_request',
@@ -512,15 +570,10 @@ function probeVersion() {
 }
 
 function shutdownAll() {
-  for (const chat of chats.values()) {
-    cancelRestart(chat);
-    clearIdleTimer(chat);
-    if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
-    try { chat.proc && chat.proc.kill(); } catch { /* ignore */ }
-  }
+  for (const chat of chats.values()) terminateChat(chat);
 }
 
 module.exports = {
   CLAUDE_BIN, buildEnv, claudeCommand, probeVersion,
-  chats, getChat, sendToChat, stopChat, cancelRestart, shutdownAll, log,
+  chats, getChat, submitMessage, stopChat, cancelRestart, terminateChat, broadcastState, shutdownAll, log,
 };
