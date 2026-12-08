@@ -50,6 +50,7 @@ interface Store {
    * 不覆盖其他会话的输入；draftRevs 是用户输入代际，防止回滚覆盖后来输入的内容 */
   drafts: Record<string, string>;
   draftRevs: Record<string, number>;
+  loginRequired: boolean; // 服务端要求密码登录（远程访问模式），弹登录框并暂停重连
 }
 
 const defaultSettings: Settings = { model: '', extra: '', defPerm: 'bypassPermissions' };
@@ -80,6 +81,7 @@ export const useStore = create<Store>(() => {
     theme: 'dark',
     drafts: {},
     draftRevs: {},
+    loginRequired: false,
   };
 });
 

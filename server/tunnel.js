@@ -87,8 +87,7 @@ function startTunnel(port, token, provider) {
   const p = (provider === true ? 'cloudflare' : String(provider || 'cloudflare')).toLowerCase();
   const t = p.startsWith('local') ? startLocaltunnel(port) : startCloudflare(port);
   t.url.then((u) => {
-    if (u) log(`🔑 带令牌直达链接 → ${u}/?token=${encodeURIComponent(token)}`);
-    if (u) log('⚠️  任何拿到这个地址的人都能操作本机 claude（含执行命令），请只在自己的设备上打开');
+    if (u) log('⚠️  公网地址不带令牌；打开后需输入登录密码（见上方 token/你设置的 --password），请勿转发');
   });
   return t;
 }

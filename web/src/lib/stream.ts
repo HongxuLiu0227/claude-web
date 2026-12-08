@@ -329,9 +329,9 @@ export function connectChatSSE(): Promise<void> {
       }
     };
 
-    source.onerror = () => { /* close 紧随其后，统一在那里重连 */ };
+    source.onerror = () => { /* close 紧随其后，统一在那里处理 */ };
     source.onclose = () => {
-      if (es === source) {
+      if (es === source && !getState().loginRequired) {
         setHint('事件流已断开，正在重连…', true);
         setTimeout(() => { if (es === source) void connectChatSSE(); }, 1500);
       }

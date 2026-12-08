@@ -1,5 +1,8 @@
 /* 令牌管理 + API 客户端。
- * 令牌来源：启动 URL 的 ?token=（服务端自动拼好）→ 存入 localStorage，之后从地址栏抹掉。 */
+ * 令牌来源：启动 URL 的 ?token=（服务端自动拼好）→ 存入 localStorage，之后从地址栏抹掉。
+ * 远程访问时主鉴权是登录后的 HttpOnly 会话 Cookie（fetch 自动携带），token 为兼容路径。 */
+
+import { useStore } from './store';
 
 const TOKEN_KEY = 'cw.token';
 
@@ -30,7 +33,9 @@ export async function api<T = unknown>(path: string, opts: RequestInit = {}): Pr
   const headers = { ...(opts.headers || {}), Authorization: `Bearer ${getToken()}` } as HeadersInit;
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) {
-    throw new ApiError('访问令牌无效：请用启动日志里打印的 URL 打开页面（或重启服务获取新令牌）', 401);
+    // 远程模式：cookie 会话失效/未登录 → 弹密码登录框
+    useStore.setState({ loginRequired: true });
+    throw new ApiError('需要登录', 401);
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;

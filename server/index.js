@@ -18,17 +18,22 @@ const express = require('express');
 
 const {
   argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
-  PORT, HOST, PERMISSION_MODES, TOKEN,
+  PORT, HOST, PERMISSION_MODES, TOKEN, PASSWORD,
+  REMOTE_CAP, ALLOW_REMOTE_BYPASS,
 } = require('./config');
 const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
 const {
   CLAUDE_BIN, probeVersion, chats, getChat, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
-const { globalClients, attach } = require('./channel');
+const { globalClients, attach, sseSend } = require('./channel');
 const { WebSocketServer } = require('ws');
 const http = require('http');
-const auth = require('./auth');
+const {
+  auth, createSession, checkSession, destroySession, loginAllowed, loginFailed, loginSucceeded,
+  parseCookies, validToken, COOKIE_NAME,
+} = require('./auth');
+const audit = require('./audit');
 const { startTunnel } = require('./tunnel');
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
@@ -39,8 +44,44 @@ function exists(p) { try { fs.accessSync(p); return true; } catch { return false
 
 const app = express();
 app.disable('x-powered-by');
-app.use('/api', auth); // 所有 API 都要令牌
+
+/* 安全响应头：防 token 随外链 Referer 泄漏、防 MIME 嗅探、防被嵌进钓鱼 iframe */
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+/* --- 登录（在鉴权中间件之前，必须是开放的） --- */
 app.use(express.json({ limit: '8mb' }));
+
+app.post('/api/login', (req, res) => {
+  const ip = req.socket.remoteAddress || '';
+  if (!loginAllowed(ip)) {
+    audit('login-locked', { ip });
+    return res.status(429).json({ error: '失败次数过多，请 60 秒后再试' });
+  }
+  const password = String((req.body || {}).password || '');
+  if (password !== PASSWORD) {
+    loginFailed(ip);
+    audit('login-failed', { ip });
+    return res.status(401).json({ error: '密码错误' });
+  }
+  loginSucceeded(ip);
+  const sid = createSession();
+  const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted;
+  res.set('Set-Cookie', `${COOKIE_NAME}=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 24 * 3600}${secure ? '; Secure' : ''}`);
+  audit('login-ok', { ip });
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (req, res) => {
+  destroySession(parseCookies(req)[COOKIE_NAME]);
+  res.json({ ok: true });
+});
+
+app.use('/api', auth); // 除 login/logout 外所有 API 都要令牌或会话
 
 /* WebSocket 与 HTTP 共用同一个 server（升级请求在 handleUpgrade 里单独鉴权） */
 const server = http.createServer(app);
@@ -124,7 +165,9 @@ function handleUpgrade(req, socket, head) {
     socket.destroy();
     return;
   }
-  if (url.searchParams.get('token') !== TOKEN) {
+  /* WS 鉴权：会话 Cookie（登录后的浏览器）或 query token（脚本/兼容） */
+  const authed = checkSessionAuth(req) || url.searchParams.get('token') === TOKEN;
+  if (!authed) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
@@ -151,6 +194,11 @@ function handleUpgrade(req, socket, head) {
   socket.destroy();
 }
 
+/** WS 升级请求的会话 Cookie 校验（复用 auth 模块的会话表） */
+function checkSessionAuth(req) {
+  return checkSession(parseCookies(req)[COOKIE_NAME]);
+}
+
 /* --- 发送消息 ---
  * 准入原则：先构造本次请求并检查是否可接受，通过前不更新 chat 的权限/模型/额外参数。 */
 app.post('/api/chat', (req, res) => {
@@ -168,6 +216,15 @@ app.post('/api/chat', (req, res) => {
     extraArgs: typeof body.extraArgs === 'string' ? body.extraArgs : chat.extraArgs,
   };
 
+  /* 远程加固：隧道模式下「全自动」降级为「自动改文件」，除非显式 --allow-remote-bypass */
+  if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS && msg.permissionMode === 'bypassPermissions') {
+    msg.permissionMode = 'acceptEdits';
+    if (!chat._capNotified) {
+      chat._capNotified = true;
+      sseSend(chat, 'notice', { text: '远程访问模式下「全自动」已降级为「自动改文件」（本机加 --allow-remote-bypass 可解除）' });
+    }
+  }
+
   // cwd 只在新会话（无进程）时可由请求指定；已有进程/清理中的会话沿用 chat.cwd
   const targetCwd = (msg.cwd && !chat.proc) ? msg.cwd : chat.cwd;
   if (!targetCwd || !exists(targetCwd)) {
@@ -176,7 +233,11 @@ app.post('/api/chat', (req, res) => {
   msg.cwd = targetCwd;
 
   const r = submitMessage(chat, msg);
-  if (r && r.ok === false) return res.status(409).json({ error: r.reason });
+  if (r && r.ok === false) {
+    audit('chat-rejected', { ip: req.socket.remoteAddress, chatId, reason: r.reason });
+    return res.status(409).json({ error: r.reason });
+  }
+  audit('chat', { ip: req.socket.remoteAddress, chatId, cwd: chat.cwd, permissionMode: msg.permissionMode, text: msg.text.slice(0, 80) });
   res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
 });
 
@@ -323,9 +384,15 @@ if (argv.doctor) {
     probeVersion(); // 提前预热，页面打开时 bootstrap 不用等
     watchTranscripts(); // 监听转录目录，终端里的 claude 有更新也推给页面
 
-    if (argv.tunnel) {
-      // 公网访问：--tunnel 或 --tunnel localtunnel；--tunnel cloudflare 留作备选（SSE 受限）
+    if (argv.tunnel && argv.tunnel !== 'none') {
+      // 公网访问：--tunnel（cloudflare 默认）/ --tunnel localtunnel
       tunnel = startTunnel(PORT, TOKEN, argv.tunnel);
+      if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS) {
+        log('🛡 远程加固：隧道模式下「全自动」已降级为「自动改文件」（--allow-remote-bypass 可解除）');
+      }
+      if (PASSWORD === TOKEN) {
+        log('🔑 远程登录密码 = 上方 token（公网地址不带令牌，打开后输入此密码登录）');
+      }
     }
 
     if (argv.open !== false && argv.open !== 'false') {

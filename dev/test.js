@@ -152,6 +152,85 @@ async function main() {
     const index = await get('/');
     check('GET / 返回页面', index.status === 200 && index.body.includes('<'), `HTTP ${index.status}`);
 
+    /* ---- 安全响应头 ---- */
+    {
+      const res = await fetch(BASE + '/');
+      check('安全响应头（X-Frame-Options / Referrer-Policy）',
+        res.headers.get('x-frame-options') === 'DENY' && res.headers.get('referrer-policy') === 'no-referrer',
+        `${res.headers.get('x-frame-options')} / ${res.headers.get('referrer-policy')}`);
+    }
+
+    /* ---- 登录与会话 ---- */
+    {
+      const bad = await fetch(`${BASE}/api/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'wrong-password' }),
+      });
+      check('错误密码登录被拒（401）', bad.status === 401, `HTTP ${bad.status}`);
+
+      const good = await fetch(`${BASE}/api/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: TOKEN }), // 未设 --password 时密码=token
+      });
+      const cookie = (good.headers.get('set-cookie') || '').split(';')[0];
+      check('正确密码登录成功并签发 Cookie', good.status === 200 && cookie.startsWith('cw_sid='), cookie.slice(0, 20) + '…');
+
+      const withCookie = await fetch(`${BASE}/api/sessions`, { headers: { Cookie: cookie } });
+      check('会话 Cookie 可访问 API（无需 token）', withCookie.status === 200, `HTTP ${withCookie.status}`);
+
+      const logout = await fetch(`${BASE}/api/logout`, { method: 'POST', headers: { Cookie: cookie } });
+      const afterLogout = await fetch(`${BASE}/api/sessions`, { headers: { Cookie: cookie } });
+      check('登出后会话失效', logout.status === 200 && afterLogout.status === 401, `${logout.status} → ${afterLogout.status}`);
+    }
+
+    /* ---- 登录限流（5 次失败锁 60s） ---- */
+    {
+      let last = 0;
+      for (let i = 0; i < 6; i++) {
+        const r = await fetch(`${BASE}/api/login`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: 'brute-force-' + i }),
+        });
+        last = r.status;
+      }
+      check('连续失败后被锁定（429）', last === 429, `第 6 次 HTTP ${last}`);
+      const duringLock = await fetch(`${BASE}/api/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: TOKEN }), // 锁定期间正确密码也进不去
+      });
+      check('锁定期间正确密码也被拒（429）', duringLock.status === 429, `HTTP ${duringLock.status}`);
+    }
+
+    /* ---- 远程加固：隧道模式下「全自动」降级 ---- */
+    {
+      const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-cap-'));
+      fs.mkdirSync(path.join(tmp3, 'claude-home', 'projects'), { recursive: true });
+      const port3 = PORT + 2;
+      const base3 = `http://127.0.0.1:${port3}`;
+      const srv3 = spawn(process.execPath, [
+        path.join(ROOT, 'server', 'index.js'),
+        '--port', String(port3), '--open', 'false', '--token', TOKEN, '--tunnel', 'none',
+      ], {
+        env: { ...process.env, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: path.join(tmp3, 'claude-home'), MOCK_LOG },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let ready3 = false;
+      srv3.stdout.on('data', (d) => { if (String(d).includes('ready')) ready3 = true; });
+      await waitFor(() => ready3, 10000, '降级测试服务启动');
+
+      const c9 = 'cap-' + Date.now();
+      const s9 = openChatStream(c9, base3);
+      await postChat(c9, 'CAP1', { permissionMode: 'bypassPermissions' }, base3);
+      await waitFor(() => s9.results >= 1, 15000, '降级场景完成');
+      const argv1 = s9.inits[0] ? s9.inits[0].argv : [];
+      check('远程模式「全自动」降级为「自动改文件」', argvHas(argv1, '--permission-mode', 'acceptEdits'), argv1.join(' '));
+      check('降级有明确提示', s9.notices.some((n) => n.includes('降级')), s9.notices.join(' | '));
+      s9.close();
+      srv3.kill();
+      await waitFor(() => !pidAlive(srv3.pid), 8000, 'srv3 退出');
+      fs.rmSync(tmp3, { recursive: true, force: true });
+    }
+
     const distDir = path.join(ROOT, 'web', 'dist');
     const evilDir = distDir.slice(0, distDir.lastIndexOf(path.sep)) + path.sep + 'dist2';
     fs.mkdirSync(evilDir, { recursive: true });

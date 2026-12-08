@@ -36,7 +36,16 @@ const PERMISSION_MODES = ['bypassPermissions', 'acceptEdits', 'default', 'plan']
 /** 访问令牌：--token 参数 > CLAUDE_WEB_TOKEN 环境变量 > 启动时随机生成 */
 const TOKEN = String(argv.token || process.env.CLAUDE_WEB_TOKEN || crypto.randomBytes(24).toString('base64url'));
 
+/** 登录密码：--password > CLAUDE_WEB_PASSWORD > 与 TOKEN 相同（随机 token 即密码） */
+const PASSWORD = String(argv.password || process.env.CLAUDE_WEB_PASSWORD || TOKEN);
+
+/** 远程加固：开了隧道就认为存在远程访问，默认把「全自动」降级（--allow-remote-bypass 解除）。
+ * 'none' 是不拉起隧道的测试值，但同样启用加固语义。 */
+const REMOTE_CAP = !!argv.tunnel;
+const ALLOW_REMOTE_BYPASS = !!argv['allow-remote-bypass'];
+
 module.exports = {
   argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
-  PORT, HOST, IDLE_TIMEOUT_MIN, PERMISSION_MODES, TOKEN,
+  PORT, HOST, IDLE_TIMEOUT_MIN, PERMISSION_MODES, TOKEN, PASSWORD,
+  REMOTE_CAP, ALLOW_REMOTE_BYPASS,
 };

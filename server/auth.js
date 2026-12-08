@@ -1,14 +1,81 @@
 'use strict';
-/* 访问令牌校验：本机无鉴权是已知的攻击面（恶意网页可向 127.0.0.1 发请求）。
- * 单 token 模型：--token / CLAUDE_WEB_TOKEN 指定，否则启动时随机生成并打印。 */
+/* 访问控制：
+ *  1. 密码登录换会话 Cookie（HttpOnly，7 天有效）——浏览器主路径
+ *  2. Bearer / query 令牌（兼容旧用法与脚本调用）
+ *  3. 登录失败限流：每 IP 连续 5 次失败锁 60 秒，防在线爆破
+ *
+ * 密码来源：--password 参数 > CLAUDE_WEB_PASSWORD 环境变量 > 启动时随机 token
+ * （随机 token 同时充当密码，日志里打印；本机自动打开的 URL 仍带 token 免登录）。 */
+const crypto = require('crypto');
 const { TOKEN } = require('./config');
 
-/** 校验 query.token 或 Authorization: Bearer（EventSource 不能加 header，只能走 query） */
-function auth(req, res, next) {
-  const header = req.headers.authorization || '';
-  const t = req.query.token || (header.startsWith('Bearer ') ? header.slice(7) : '');
-  if (t !== TOKEN) return res.status(401).json({ error: 'unauthorized' });
-  next();
+const COOKIE_NAME = 'cw_sid';
+const SESSION_TTL = 7 * 24 * 3600e3; // 7 天
+
+/* 会话表：sid -> expiresAt（内存存储，重启失效） */
+const sessions = new Map();
+
+function createSession() {
+  const sid = crypto.randomBytes(24).toString('base64url');
+  sessions.set(sid, Date.now() + SESSION_TTL);
+  return sid;
 }
 
-module.exports = auth;
+function checkSession(sid) {
+  if (!sid) return false;
+  const exp = sessions.get(sid);
+  if (!exp) return false;
+  if (Date.now() > exp) { sessions.delete(sid); return false; }
+  return true;
+}
+
+function destroySession(sid) {
+  sessions.delete(sid);
+}
+
+/* 登录限流 */
+const MAX_FAILS = 5;
+const LOCK_MS = 60e3;
+const attempts = new Map(); // ip -> { fails, lockedUntil }
+
+function loginAllowed(ip) {
+  const a = attempts.get(ip);
+  return !(a && a.lockedUntil && Date.now() < a.lockedUntil);
+}
+function loginFailed(ip) {
+  const a = attempts.get(ip) || { fails: 0, lockedUntil: 0 };
+  a.fails++;
+  if (a.fails >= MAX_FAILS) { a.lockedUntil = Date.now() + LOCK_MS; a.fails = 0; }
+  attempts.set(ip, a);
+}
+function loginSucceeded(ip) {
+  attempts.delete(ip);
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function validToken(t) {
+  return !!t && t === TOKEN;
+}
+
+/** API 鉴权中间件：会话 Cookie 或 Bearer/query 令牌，二选一通过即可 */
+function auth(req, res, next) {
+  if (checkSession(parseCookies(req)[COOKIE_NAME])) return next();
+  const header = req.headers.authorization || '';
+  const t = req.query.token || (header.startsWith('Bearer ') ? header.slice(7) : '');
+  if (validToken(t)) return next();
+  return res.status(401).json({ error: 'unauthorized' });
+}
+
+module.exports = {
+  auth, createSession, checkSession, destroySession,
+  loginAllowed, loginFailed, loginSucceeded,
+  parseCookies, validToken, COOKIE_NAME,
+};

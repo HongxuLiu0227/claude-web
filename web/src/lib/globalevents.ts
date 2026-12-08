@@ -1,5 +1,6 @@
 /* 全局 WS 通道：转录目录变化 → 刷新侧边栏 + 打开的历史会话 */
 import { wsUrl } from './api';
+import { useStore } from './store';
 import { reloadOpenSession, scheduleRefreshSessions } from './sessions';
 
 export function connectGlobalEvents() {
@@ -20,7 +21,8 @@ export function connectGlobalEvents() {
     };
     ws.onclose = () => {
       ws = null;
-      if (!closed) setTimeout(connect, 2000); // 断线自动重连（原 EventSource 自带，WS 需手动）
+      // 未登录导致的断开不自动重连（登录框会拦截，登录成功后整页刷新重建）
+      if (!closed && !useStore.getState().loginRequired) setTimeout(connect, 2000);
     };
   };
   connect();
@@ -28,7 +30,7 @@ export function connectGlobalEvents() {
   return {
     close() {
       closed = true;
-      try { ws && ws.close(); } catch { /* ignore */ }
+      try { if (ws) ws.close(); } catch { /* ignore */ }
     },
   };
 }

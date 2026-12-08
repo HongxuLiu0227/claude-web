@@ -14,6 +14,7 @@ import { ChatView } from '@/components/ChatView';
 import { Composer } from '@/components/Composer';
 import { NewChatDialog } from '@/components/NewChatDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
+import { LoginDialog } from '@/components/LoginDialog';
 
 function boot() {
   initToken();
@@ -77,6 +78,7 @@ export default function App() {
       </main>
       <NewChatDialog />
       <SettingsDialog />
+      <LoginDialog />
     </div>
   );
 }
