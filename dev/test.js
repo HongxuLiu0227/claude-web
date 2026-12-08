@@ -68,7 +68,7 @@ function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-/* 打开一个 chat 的 SSE 流，返回事件收集器 */
+/* 打开一个 chat 的 WS 事件流，返回事件收集器（Node 自带 WebSocket 客户端） */
 function openChatStream(chatId, base = BASE) {
   const seen = {
     inits: [],        // { argv, pid, session_id }
@@ -82,40 +82,28 @@ function openChatStream(chatId, base = BASE) {
     text: '',
     close: null,
   };
-  (async () => {
-    const es = await fetch(`${base}/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}`);
-    const reader = es.body.getReader();
-    // cancel() 的 promise 在服务死亡后可能 reject，必须兜住，否则 unhandled rejection 崩测试进程
-    seen.close = () => { try { reader.cancel().catch(() => {}); } catch { /* ignore */ } };
-    const dec = new TextDecoder();
-    let buf = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf('\n\n')) >= 0) {
-        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
-        const line = chunk.split('\n').find((l) => l.startsWith('data: '));
-        if (!line) continue;
-        const m = JSON.parse(line.slice(6));
-        if (m.k === 'state') { seen.states.push(m.status); seen.perms.push(m.permissionMode); }
-        else if (m.k === 'error') seen.errors.push(m.text);
-        else if (m.k === 'exit') seen.exits.push(m);
-        else if (m.k === 'notice') seen.notices.push(m.text);
-        else if (m.k === 'ev') {
-          const d = m.d;
-          if (d.type === 'system' && d.subtype === 'init') {
-            seen.inits.push({ argv: d.argv || [], pid: d.pid, session_id: d.session_id });
-          }
-          if (d.type === 'result') { seen.results++; seen.resultTexts.push(d.result || ''); }
-          if (d.type === 'stream_event' && d.event && d.event.type === 'content_block_delta' && d.event.delta.text) {
-            seen.text += d.event.delta.text;
-          }
-        }
+  const wsUrl = base.replace(/^http/, 'ws')
+    + `/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}`;
+  const ws = new WebSocket(wsUrl);
+  seen.close = () => { try { ws.close(); } catch { /* ignore */ } };
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(String(ev.data)); } catch { return; }
+    if (m.k === 'state') { seen.states.push(m.status); seen.perms.push(m.permissionMode); }
+    else if (m.k === 'error') seen.errors.push(m.text);
+    else if (m.k === 'exit') seen.exits.push(m);
+    else if (m.k === 'notice') seen.notices.push(m.text);
+    else if (m.k === 'ev') {
+      const d = m.d;
+      if (d.type === 'system' && d.subtype === 'init') {
+        seen.inits.push({ argv: d.argv || [], pid: d.pid, session_id: d.session_id });
+      }
+      if (d.type === 'result') { seen.results++; seen.resultTexts.push(d.result || ''); }
+      if (d.type === 'stream_event' && d.event && d.event.type === 'content_block_delta' && d.event.delta.text) {
+        seen.text += d.event.delta.text;
       }
     }
-  })().catch(() => {});
+  };
   return seen;
 }
 
@@ -431,19 +419,13 @@ async function main() {
     /* ================= 列表变化推送 ================= */
     {
       let sessionsChanged = 0;
-      const les = await fetch(`${BASE}/api/sessions/events?token=${TOKEN}`);
-      const lreader = les.body.getReader();
-      const ldec = new TextDecoder();
-      let lbuf = '';
-      const lpump = (async () => {
-        while (true) {
-          const { value, done } = await lreader.read();
-          if (done) break;
-          lbuf += ldec.decode(value, { stream: true });
-          if (lbuf.includes('sessions-changed')) { sessionsChanged++; lbuf = ''; }
-        }
-      })();
-      await sleep(200);
+      const lws = new WebSocket(BASE.replace(/^http/, 'ws') + `/api/sessions/events?token=${TOKEN}`);
+      lws.onmessage = (ev) => {
+        try {
+          if (JSON.parse(String(ev.data)).k === 'sessions-changed') sessionsChanged++;
+        } catch { /* ignore */ }
+      };
+      await sleep(300);
       const c8 = 'push-' + Date.now();
       const s = openChatStream(c8);
       await postChat(c8, 'PU1', { permissionMode: 'bypassPermissions' });
@@ -451,8 +433,7 @@ async function main() {
       await waitFor(() => sessionsChanged >= 1, 5000, 'sessions-changed');
       check('会话列表变化推送', sessionsChanged >= 1, `收到 ${sessionsChanged} 次`);
       s.close();
-      lreader.cancel();
-      await lpump.catch(() => {});
+      try { lws.close(); } catch { /* ignore */ }
     }
   } finally {
     srv.kill();

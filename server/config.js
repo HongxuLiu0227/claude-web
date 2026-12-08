@@ -25,7 +25,8 @@ const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.c
 const PROJECTS_DIR = path.join(CLAUDE_HOME, 'projects');
 
 const PORT = Number(argv.port || process.env.PORT || 7788);
-const HOST = '127.0.0.1';
+/** 监听地址：默认仅本机。--host 0.0.0.0 暴露到局域网（公网访问请用 --tunnel） */
+const HOST = String(argv.host || process.env.HOST || '127.0.0.1');
 
 /** 空闲多少分钟后挂起 claude 子进程（下次发消息用 --resume 无痕接回）；0 = 不挂起 */
 const IDLE_TIMEOUT_MIN = argv['idle-timeout'] !== undefined ? Number(argv['idle-timeout']) : 15;

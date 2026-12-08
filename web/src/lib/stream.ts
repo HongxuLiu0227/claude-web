@@ -5,7 +5,7 @@
  *  - parent_tool_use_id 非空的子 agent（Task）消息不进主界面
  *  - tool_result 按 tool_use_id 回写卡片（toolBlocks 全局索引，跨回合有效）
  */
-import { api, ApiError, sseUrl } from './api';
+import { api, ApiError, wsUrl } from './api';
 import { getState, nextKey, setState, useStore } from './store';
 import type { Block, Msg } from './types';
 import { persist, scheduleRefreshSessions, setHint } from './sessions';
@@ -25,7 +25,7 @@ let turn: TurnMeta | null = null;
 type ToolBlock = Extract<Block, { type: 'tool_use' }>;
 const toolBlocks = new Map<string, ToolBlock>();
 
-let es: EventSource | null = null;
+let es: WebSocket | null = null;
 let esChatId = '';
 
 export function closeChatSSE() {
@@ -269,17 +269,16 @@ function handleEvent(d: Record<string, unknown>) {
   }
 }
 
-/* ---- SSE 连接 ---- */
+/* ---- 事件通道（WebSocket） ---- */
 export function connectChatSSE(): Promise<void> {
   return new Promise((resolve) => {
     const st = getState();
-    if (es && esChatId === st.chatId && es.readyState !== 2) return resolve();
+    if (es && esChatId === st.chatId && es.readyState <= 1) return resolve();
 
     closeChatSSE();
-    const url = sseUrl(
+    const source = new WebSocket(wsUrl(
       `/api/events?chatId=${encodeURIComponent(st.chatId)}&cwd=${encodeURIComponent(st.cwd || '')}`,
-    );
-    const source = new EventSource(url);
+    ));
     es = source;
     esChatId = st.chatId;
 
@@ -290,7 +289,7 @@ export function connectChatSSE(): Promise<void> {
 
     source.onmessage = (ev) => {
       let msg: Record<string, unknown>;
-      try { msg = JSON.parse(ev.data) as Record<string, unknown>; } catch { return; }
+      try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
       switch (msg.k) {
         case 'state':
           setState({
@@ -330,8 +329,9 @@ export function connectChatSSE(): Promise<void> {
       }
     };
 
-    source.onerror = () => {
-      if (source.readyState === 2) {
+    source.onerror = () => { /* close 紧随其后，统一在那里重连 */ };
+    source.onclose = () => {
+      if (es === source) {
         setHint('事件流已断开，正在重连…', true);
         setTimeout(() => { if (es === source) void connectChatSSE(); }, 1500);
       }

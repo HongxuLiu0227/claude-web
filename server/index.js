@@ -3,8 +3,8 @@
  *   GET  /api/bootstrap         启动信息（claude 路径/版本/默认 cwd）
  *   GET  /api/sessions          历史会话列表
  *   GET  /api/session?id=       单个会话回放
- *   GET  /api/events            SSE：单个 chat 的事件流
- *   GET  /api/sessions/events   SSE：全局列表变化通知
+ *   WS   /api/events            单个 chat 的事件流（WebSocket）
+ *   WS   /api/sessions/events   全局列表变化通知（WebSocket）
  *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?}
  *   POST /api/stop              interrupt 当前回合
  *   POST /api/close             关闭会话、杀子进程
@@ -25,8 +25,11 @@ const {
   CLAUDE_BIN, probeVersion, chats, getChat, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
-const { globalClients, sseHeaders, heartbeat } = require('./sse');
+const { globalClients, attach } = require('./channel');
+const { WebSocketServer } = require('ws');
+const http = require('http');
 const auth = require('./auth');
+const { startTunnel } = require('./tunnel');
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 
@@ -38,6 +41,11 @@ const app = express();
 app.disable('x-powered-by');
 app.use('/api', auth); // 所有 API 都要令牌
 app.use(express.json({ limit: '8mb' }));
+
+/* WebSocket 与 HTTP 共用同一个 server（升级请求在 handleUpgrade 里单独鉴权） */
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', handleUpgrade);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -103,29 +111,45 @@ app.get('/api/session', (req, res) => {
   res.json(data);
 });
 
-/* --- 全局事件流：列表变化通知（所有页面共用） --- */
-app.get('/api/sessions/events', (req, res) => {
-  sseHeaders(res);
-  globalClients.add(res);
-  const hb = heartbeat(res);
-  req.on('close', () => { clearInterval(hb); globalClients.delete(res); });
-});
+/* --- 实时事件通道（WebSocket，见文件头说明） ---
+ * 两条逻辑通道共用 upgrade 处理：
+ *   /api/events?chatId=xx       单个 chat 的事件流
+ *   /api/sessions/events        全局列表变化通知
+ * 浏览器 WebSocket 不能自定义请求头，token 走 query（与旧 SSE 一致）。 */
+function handleUpgrade(req, socket, head) {
+  let url;
+  try {
+    url = new URL(req.url, 'http://127.0.0.1');
+  } catch {
+    socket.destroy();
+    return;
+  }
+  if (url.searchParams.get('token') !== TOKEN) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
 
-/* --- SSE 事件流（单个 chat） --- */
-app.get('/api/events', (req, res) => {
-  const chatId = String(req.query.chatId || '');
-  if (!chatId) return res.status(400).json({ error: 'missing chatId' });
-  const chat = getChat(chatId, String(req.query.cwd || ''));
-
-  sseHeaders(res);
-  chat.clients.add(res);
-  broadcastState(chat); // 首帧与后续广播同一语义：报告进程的实际运行配置
-  const hb = heartbeat(res);
-  req.on('close', () => {
-    clearInterval(hb);
-    chat.clients.delete(res);
-  });
-});
+  if (url.pathname === '/api/sessions/events') {
+    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, globalClients));
+    return;
+  }
+  if (url.pathname === '/api/events') {
+    const chatId = url.searchParams.get('chatId') || '';
+    if (!chatId) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const chat = getChat(chatId, url.searchParams.get('cwd') || '');
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      attach(ws, chat.clients);
+      broadcastState(chat); // 首帧与后续广播同一语义：报告进程的实际运行配置
+    });
+    return;
+  }
+  socket.destroy();
+}
 
 /* --- 发送消息 ---
  * 准入原则：先构造本次请求并检查是否可接受，通过前不更新 chat 的权限/模型/额外参数。 */
@@ -272,10 +296,12 @@ async function doctor() {
   return true;
 }
 
+let tunnel = null;
 let shutdownStarted = false;
 function shutdown() {
   if (shutdownStarted) return;
   shutdownStarted = true;
+  if (tunnel) tunnel.stop();
   // 等待子进程清理完成（SIGTERM→SIGKILL 上限 2.6s/chat），兜底 5s 全局上限
   shutdownAll().then(() => process.exit(0));
   const t = setTimeout(() => process.exit(0), 5000);
@@ -287,7 +313,7 @@ process.on('SIGTERM', shutdown);
 if (argv.doctor) {
   doctor().then((ok) => process.exit(ok ? 0 : 1));
 } else {
-  app.listen(PORT, HOST, () => {
+  server.listen(PORT, HOST, () => {
     const url = `http://${HOST}:${PORT}`;
     log(`claude: ${CLAUDE_BIN}${exists(CLAUDE_BIN) || CLAUDE_BIN === 'claude' ? '' : '  ⚠ 这个路径不存在'}`);
     log(`transcripts: ${PROJECTS_DIR}`);
@@ -296,6 +322,11 @@ if (argv.doctor) {
 
     probeVersion(); // 提前预热，页面打开时 bootstrap 不用等
     watchTranscripts(); // 监听转录目录，终端里的 claude 有更新也推给页面
+
+    if (argv.tunnel) {
+      // 公网访问：--tunnel 或 --tunnel localtunnel；--tunnel cloudflare 留作备选（SSE 受限）
+      tunnel = startTunnel(PORT, TOKEN, argv.tunnel);
+    }
 
     if (argv.open !== false && argv.open !== 'false') {
       openBrowser(`${url}/?token=${encodeURIComponent(TOKEN)}`);

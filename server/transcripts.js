@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { PROJECTS_DIR } = require('./config');
-const { broadcastSessionsChanged } = require('./sse');
+const { broadcastSessionsChanged } = require('./channel');
 
 const scanCache = new Map(); // file -> { mtimeMs, size, meta }
 

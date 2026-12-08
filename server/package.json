@@ -5,6 +5,7 @@
   "description": "claude-web 服务端：Express 路由 + claude 进程管理 + 转录解析",
   "main": "index.js",
   "dependencies": {
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "ws": "^8.23.1"
   }
 }

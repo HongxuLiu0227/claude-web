@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const { argv, IDLE_TIMEOUT_MIN, PERMISSION_MODES } = require('./config');
-const { sseSend, broadcastSessionsChanged } = require('./sse');
+const { sseSend, broadcastSessionsChanged } = require('./channel');
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 

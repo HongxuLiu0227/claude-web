@@ -33,8 +33,26 @@ node server/index.js --open false      # 不自动开浏览器（远程环境用
 node server/index.js --claude /usr/local/bin/claude   # 手动指定 CLI 路径
 node server/index.js --token mytoken   # 手动指定访问令牌（也可 CLAUDE_WEB_TOKEN 环境变量）
 node server/index.js --idle-timeout 30 # 空闲 30 分钟后挂起 claude 进程（默认 15，0 = 不挂起）
+node server/index.js --host 0.0.0.0    # 监听局域网（公网请用 --tunnel）
+node server/index.js --tunnel          # 公网访问：Cloudflare 快速隧道（默认）
+node server/index.js --tunnel localtunnel   # 备选隧道（首次访问有验证页，偶发抖动）
 npm run doctor                         # 环境自检：claude 路径 / 版本 / 转录目录
 ```
+
+### 远程访问（公网）
+
+`--tunnel` 会在启动时拉起 [Cloudflare 快速隧道](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/)（需先 `brew install cloudflared` 或对应平台安装），日志里会打印一个带 token 的公网地址：
+
+```
+[claude-web] 🌐 公网地址 → https://xxx-yyy.trycloudflare.com
+[claude-web] 🔑 带令牌直达链接 → https://xxx-yyy.trycloudflare.com/?token=...
+```
+
+在任何设备的浏览器打开这个链接，就能用上本机的 Claude Code——聊天、流式输出、工具卡片全部可用（实时通道走 WebSocket，隧道/代理兼容性好）。注意：
+
+- **地址每次启动随机变化**；要固定地址需要自己的域名 + Cloudflare named tunnel
+- ⚠️ **拿到地址=拿到本机 shell**（全自动模式下），只在自己设备上打开，别转发
+- 隧道只是传输层，API 令牌校验一样不少；无 token 一律 401
 
 > 关闭窗口 / `Ctrl+C` 即停止服务；Claude 子进程会一起退出。
 
@@ -84,14 +102,14 @@ npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/SSE/空闲回
 ## 工作原理
 
 ```
-浏览器 (SSE) ⇄ server/ (Express) ⇄ claude -p --input-format stream-json --output-format stream-json
+浏览器 (WebSocket) ⇄ server/ (Express) ⇄ claude -p --input-format stream-json --output-format stream-json
                     │
                     └── 读 ~/.claude/projects/**.jsonl 做历史列表与回放（fs.watch 监听变化）
 ```
 
 1. 服务端用 `spawn` 起一个**常驻**的 `claude` 子进程，`stdin` 喂用户消息（JSON 行），`stdout` 读事件流。
 2. `--include-partial-messages` 让 CLI 吐出逐字增量，界面才有打字机效果。
-3. 服务端把事件通过 **SSE** 推给浏览器；前端按 `content_block_*` 事件组装文本/思考/工具卡片。
+3. 服务端把事件通过 **WebSocket** 推给浏览器（兼容隧道/代理；早期版本用 SSE，被 Cloudflare 缓冲后迁移）；前端按 `content_block_*` 事件组装文本/思考/工具卡片。
 4. 会话 ID 来自 CLI 的 `init` 事件；切换历史会话时用 `--resume <id>` 接上上下文。
 5. **空闲回收**：15 分钟（可调）没活动的会话自动挂起子进程，下次发消息用 `--resume` 无痕接回，不丢上下文。
 6. 中文经 stdin 时统一转成 `\uXXXX` 转义（Windows 控制台按 GBK 解码 stdin，直接写 UTF-8 会乱码）。
@@ -148,10 +166,11 @@ token 每次启动随机生成。用日志里打印的最新 URL 重新打开页
 ```
 claude-web/
 ├─ server/                 服务端（Node.js + Express）
-│  ├─ index.js                路由 / 静态服务 / 自检 / 启动
+│  ├─ index.js                路由 / 静态服务 / WS upgrade / 自检 / 启动
 │  ├─ claude.js               claude 进程管理：spawn / resume / 空闲回收 / interrupt
 │  ├─ transcripts.js          jsonl 转录解析 + fs.watch 变更监听
-│  ├─ sse.js                  两条 SSE 通道（聊天事件 / 列表刷新）
+│  ├─ channel.js              两条 WebSocket 通道（聊天事件 / 列表刷新）
+│  ├─ tunnel.js               公网隧道（cloudflared / localtunnel）
 │  ├─ auth.js                 访问令牌中间件
 │  └─ config.js               启动参数与常量
 ├─ web/                    前端（React 18 + TypeScript + Vite + Tailwind + shadcn/ui）

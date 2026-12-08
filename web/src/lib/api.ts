@@ -48,3 +48,10 @@ export function sseUrl(path: string): string {
   const sep = path.includes('?') ? '&' : '?';
   return `${path}${sep}token=${encodeURIComponent(getToken())}`;
 }
+
+/* WebSocket 通道地址（ws/wss 跟随当前页面协议，token 走 query） */
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const sep = path.includes('?') ? '&' : '?';
+  return `${proto}//${window.location.host}${path}${sep}token=${encodeURIComponent(getToken())}`;
+}
