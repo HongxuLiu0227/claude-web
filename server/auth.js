@@ -14,6 +14,17 @@ const SESSION_TTL = 7 * 24 * 3600e3; // 7 天
 
 /* 会话表：sid -> expiresAt（内存存储，重启失效） */
 const sessions = new Map();
+/* sid -> Set<ws>：该会话建立的 WebSocket 连接，登出时一并撤销 */
+const sessionClients = new Map();
+
+/* 每小时清扫过期会话，避免内存只增不减 */
+const sweeper = setInterval(() => {
+  const now = Date.now();
+  for (const [sid, exp] of sessions) {
+    if (now > exp) destroySession(sid);
+  }
+}, 3600e3);
+if (sweeper.unref) sweeper.unref();
 
 function createSession() {
   const sid = crypto.randomBytes(24).toString('base64url');
@@ -29,8 +40,26 @@ function checkSession(sid) {
   return true;
 }
 
+/** 登记某会话的 WS 连接（登出时统一关闭） */
+function trackSessionClient(sid, ws) {
+  if (!sid) return;
+  let set = sessionClients.get(sid);
+  if (!set) { set = new Set(); sessionClients.set(sid, set); }
+  set.add(ws);
+  ws.on('close', () => {
+    set.delete(ws);
+    if (!set.size) sessionClients.delete(sid);
+  });
+}
+
 function destroySession(sid) {
   sessions.delete(sid);
+  // 登出必须同时撤销该会话已建立的 WebSocket，否则通道存活到自然断开
+  const set = sessionClients.get(sid);
+  if (set) {
+    for (const ws of set) { try { ws.close(); } catch { /* ignore */ } }
+    sessionClients.delete(sid);
+  }
 }
 
 /* 登录限流 */
@@ -52,11 +81,26 @@ function loginSucceeded(ip) {
   attempts.delete(ip);
 }
 
+/** 真实客户端 IP：经过本地反代（cloudflared 等回连 127.0.0.1）时取 X-Forwarded-For
+ * 首跳，否则隧道下所有用户共享一个限流计数，一个人被锁全员被锁 */
+function clientIp(req) {
+  const peer = req.socket.remoteAddress || '';
+  const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  const xff = req.headers['x-forwarded-for'];
+  if (isLoopback && xff) return String(xff).split(',')[0].trim();
+  return peer;
+}
+
 function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) {
+      const k = part.slice(0, i).trim();
+      const v = part.slice(i + 1).trim();
+      // 畸形百分号编码（%zz 等）会让 decodeURIComponent 抛异常——未登录请求也能触发
+      try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
+    }
   }
   return out;
 }
@@ -75,7 +119,7 @@ function auth(req, res, next) {
 }
 
 module.exports = {
-  auth, createSession, checkSession, destroySession,
-  loginAllowed, loginFailed, loginSucceeded,
+  auth, createSession, checkSession, destroySession, trackSessionClient,
+  loginAllowed, loginFailed, loginSucceeded, clientIp,
   parseCookies, validToken, COOKIE_NAME,
 };

@@ -6,7 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { StringDecoder } = require('string_decoder');
-const { argv, IDLE_TIMEOUT_MIN, PERMISSION_MODES } = require('./config');
+const { argv, IDLE_TIMEOUT_MIN, PERMISSION_MODES, REMOTE_CAP, ALLOW_REMOTE_BYPASS } = require('./config');
 const { sseSend, broadcastSessionsChanged } = require('./channel');
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
@@ -166,7 +166,18 @@ function buildArgs(chat) {
   if (chat.sessionId) a.push('--resume', chat.sessionId);
   a.push('--permission-mode', PERMISSION_MODES.includes(chat.permissionMode) ? chat.permissionMode : 'bypassPermissions');
   if (chat.model) a.push('--model', chat.model);
-  a.push(...splitArgs(chat.extraArgs));
+
+  let extra = splitArgs(chat.extraArgs);
+  if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS && extra.length) {
+    // 远程加固：extraArgs 可注入 --permission-mode/--dangerously-skip-permissions/--allowedTools
+    // 等参数绕过权限降级（CLI 以后出现的参数为准），远程模式下整体忽略
+    extra = [];
+    if (!chat._extraArgsIgnored) {
+      chat._extraArgsIgnored = true;
+      sseSend(chat, 'notice', { text: '远程访问模式下额外参数（extraArgs）已被忽略（本机加 --allow-remote-bypass 可解除）' });
+    }
+  }
+  a.push(...extra);
   return a;
 }
 

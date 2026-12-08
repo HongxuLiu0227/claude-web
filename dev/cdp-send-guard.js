@@ -272,6 +272,24 @@ const check = (name, ok, detail = '') => {
     check('T6b 被拒文未进入进程', !mockMsgs().includes('T6B-被拒文'), '');
     check('T6b 有服务端原因提示', await evaluate(`document.body.innerText.includes('正在生成中')`));
 
+    /* ================= T7：WS 断线重连不把同一回复拆成两个气泡 ================= */
+    await newChat();
+    await evaluate(`(() => {
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'T7-重连测试');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__cw.useStore.setState({ settings: { model: '', extra: '--mock-delay=3000', defPerm: 'bypassPermissions' } });
+      [...document.querySelectorAll('button')].find(x => x.title === '发送').click();
+      return 'ok';
+    })()`);
+    await sleep(4500); // mock 延迟 3s 后开始流式，确保已在生成中
+    await evaluate(`window.__cw.reconnect(); 'reconnecting'`);
+    if (!(await waitStatus('空闲', 25000))) throw new Error('T7 回合未完成');
+    await sleep(500);
+    const assistantBubbles = await evaluate(`[...document.querySelectorAll('main div.px-6.py-2')].filter(e => !e.className.includes('justify-end')).length`);
+    check('T7 重连后同一回复只有一个气泡', assistantBubbles === 1, `assistant 气泡数=${assistantBubbles}`);
+
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
     check('无 JS 异常', jsErrors.length === 0);
   } finally {

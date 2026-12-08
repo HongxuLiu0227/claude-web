@@ -6,7 +6,7 @@ import { initTheme } from '@/lib/theme';
 import { LS, setState, useStore } from '@/lib/store';
 import type { BootInfo } from '@/lib/types';
 import { loadSessions, openSession, setHint } from '@/lib/sessions';
-import { closeChatSSE, send } from '@/lib/stream';
+import { closeChatSSE, connectChatSSE, send } from '@/lib/stream';
 import { connectGlobalEvents } from '@/lib/globalevents';
 import { Sidebar } from '@/components/Sidebar';
 import { TopBar } from '@/components/TopBar';
@@ -49,10 +49,11 @@ function boot() {
     if (document.visibilityState === 'visible') void loadSessions();
   }, 60000);
 
-  window.addEventListener('beforeunload', closeChatSSE);
+  const onUnload = () => closeChatSSE();
+  window.addEventListener('beforeunload', onUnload);
   return () => {
     clearInterval(poll);
-    window.removeEventListener('beforeunload', closeChatSSE);
+    window.removeEventListener('beforeunload', onUnload);
   };
 }
 
@@ -61,7 +62,7 @@ function getDefaultPerm() {
 }
 
 /* 调试/自动化测试钩子（纯本机工具，页面本来就只服务 127.0.0.1） */
-(window as unknown as Record<string, unknown>).__cw = { useStore, send };
+(window as unknown as Record<string, unknown>).__cw = { useStore, send, reconnect: connectChatSSE };
 
 export default function App() {
   useEffect(boot, []);

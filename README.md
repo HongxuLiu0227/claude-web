@@ -64,7 +64,7 @@ npm run doctor                         # 环境自检：claude 路径 / 版本 /
 
 - **密码登录**：公网地址不带 token，打开后弹登录框；密码 = `--password` 指定的值（未指定时 = 日志里的 token）。登录成功发 HttpOnly 会话 Cookie（7 天），token 不出现在浏览器历史/转发里
 - **登录限流**：同一 IP 连续 5 次失败锁 60 秒
-- **权限降级**：远程会话的「全自动」强制降级为「自动改文件」（确认过风险后可用 `--allow-remote-bypass` 解除）
+- **权限降级**：远程会话的「全自动」强制降级为「自动改文件」（确认过风险后可用 `--allow-remote-bypass` 解除）；同时禁用 extraArgs（可携带跳过权限/加载任意 MCP 的参数）
 - **安全响应头**：Referrer-Policy / X-Frame-Options / nosniff
 - **审计日志**：登录尝试与每条消息都记录在 `~/.claude-web/audit.jsonl`
 

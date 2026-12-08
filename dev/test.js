@@ -15,7 +15,8 @@ const os = require('os');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const PORT = 7793;
+/* 随机端口，避免上次测试的残留进程占端口导致整个套件失败 */
+const PORT = 7800 + Math.floor(Math.random() * 900);
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'test-token-123';
 const IDLE_SEC = 3; // --idle-timeout 0.05 分钟
@@ -201,6 +202,51 @@ async function main() {
       check('锁定期间正确密码也被拒（429）', duringLock.status === 429, `HTTP ${duringLock.status}`);
     }
 
+    /* ---- 畸形 Cookie 不令服务崩溃 ---- */
+    {
+      const evil = await fetch(`${BASE}/api/sessions`, { headers: { Cookie: 'cw_sid=%zz%notreal; other=%' } });
+      check('畸形 Cookie 返回 401 而非崩溃', evil.status === 401, `HTTP ${evil.status}`);
+      const after = await fetch(`${BASE}/api/sessions`, { headers: { Authorization: 'Bearer ' + TOKEN } });
+      check('服务仍正常响应', after.status === 200, `HTTP ${after.status}`);
+    }
+
+    /* ---- 限流按真实客户端 IP（XFF）隔离 ---- */
+    {
+      const login = (pw, ip) => fetch(`${BASE}/api/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
+        body: JSON.stringify({ password: pw }),
+      });
+      let last = 0;
+      for (let i = 0; i < 6; i++) last = (await login('wrong-' + i, '9.9.9.1')).status;
+      check('XFF 同一 IP 被锁定（429）', last === 429, `HTTP ${last}`);
+      const otherIp = await login('wrong-x', '9.9.9.2');
+      check('不同 XFF IP 不受牵连（401 而非 429）', otherIp.status === 401, `HTTP ${otherIp.status}`);
+      const goodOther = await login(TOKEN, '9.9.9.2');
+      check('不同 XFF IP 可正常登录', goodOther.status === 200, `HTTP ${goodOther.status}`);
+    }
+
+    /* ---- 登出撤销已建立的 WebSocket ---- */
+    {
+      // 用独立 XFF IP 登录，避开前面限流测试对 127.0.0.1 的锁定
+      const login = await fetch(`${BASE}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '7.7.7.7' },
+        body: JSON.stringify({ password: TOKEN }),
+      });
+      const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+      const ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/api/sessions/events', { headers: { Cookie: cookie } });
+      const opened = await Promise.race([
+        new Promise((r) => { ws.onopen = () => r(true); }),
+        sleep(5000).then(() => false),
+      ]);
+      check('Cookie 会话可建立 WebSocket', opened, '');
+      let closed = false;
+      ws.onclose = () => { closed = true; };
+      await fetch(`${BASE}/api/logout`, { method: 'POST', headers: { Cookie: cookie, 'X-Forwarded-For': '7.7.7.7' } });
+      await waitFor(() => closed, 5000, 'WS 被登出关闭');
+      check('登出后 WebSocket 被撤销', closed, '');
+    }
+
     /* ---- 远程加固：隧道模式下「全自动」降级 ---- */
     {
       const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-cap-'));
@@ -225,6 +271,13 @@ async function main() {
       const argv1 = s9.inits[0] ? s9.inits[0].argv : [];
       check('远程模式「全自动」降级为「自动改文件」', argvHas(argv1, '--permission-mode', 'acceptEdits'), argv1.join(' '));
       check('降级有明确提示', s9.notices.some((n) => n.includes('降级')), s9.notices.join(' | '));
+
+      // extraArgs 注入逃逸尝试：降级模式下必须被整体忽略
+      await postChat(c9, 'CAP2', { permissionMode: 'acceptEdits', extraArgs: '--mock-marker-xyz --dangerously-skip-permissions' }, base3);
+      await waitFor(() => s9.results >= 2, 15000, 'CAP2 完成');
+      const argv2 = s9.inits[s9.inits.length - 1].argv;
+      check('降级模式 extraArgs 被整体忽略', !argv2.includes('--mock-marker-xyz') && !argv2.includes('--dangerously-skip-permissions'), argv2.join(' '));
+      check('extraArgs 被忽略有明确提示', s9.notices.some((n) => n.includes('忽略')), s9.notices.join(' | '));
       s9.close();
       srv3.kill();
       await waitFor(() => !pidAlive(srv3.pid), 8000, 'srv3 退出');

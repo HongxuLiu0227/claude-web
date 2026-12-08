@@ -28,14 +28,18 @@ const toolBlocks = new Map<string, ToolBlock>();
 let es: WebSocket | null = null;
 let esChatId = '';
 
-export function closeChatSSE() {
+export function closeChatSSE(keepTurn = false) {
   if (es) {
     try { es.close(); } catch { /* ignore */ }
     es = null;
     esChatId = '';
   }
-  turn = null;
-  toolBlocks.clear();
+  /* 同一 chat 的断线重连要保留回合状态：否则重连后的 content_block_delta
+   * 会新建一个 turn，把同一回复拆成两个气泡。切换会话时才真正清空。 */
+  if (!keepTurn) {
+    turn = null;
+    toolBlocks.clear();
+  }
 }
 
 /* ---- 渲染推送：把 turn 工作数组快照进 store ---- */
@@ -275,7 +279,7 @@ export function connectChatSSE(): Promise<void> {
     const st = getState();
     if (es && esChatId === st.chatId && es.readyState <= 1) return resolve();
 
-    closeChatSSE();
+    closeChatSSE(esChatId === st.chatId && esChatId !== '');
     const source = new WebSocket(wsUrl(
       `/api/events?chatId=${encodeURIComponent(st.chatId)}&cwd=${encodeURIComponent(st.cwd || '')}`,
     ));

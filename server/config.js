@@ -40,8 +40,9 @@ const TOKEN = String(argv.token || process.env.CLAUDE_WEB_TOKEN || crypto.random
 const PASSWORD = String(argv.password || process.env.CLAUDE_WEB_PASSWORD || TOKEN);
 
 /** 远程加固：开了隧道就认为存在远程访问，默认把「全自动」降级（--allow-remote-bypass 解除）。
- * 'none' 是不拉起隧道的测试值，但同样启用加固语义。 */
-const REMOTE_CAP = !!argv.tunnel;
+ * 'none' 是不拉起隧道的测试值，但同样启用加固语义；
+ * 其他部署方式（自建反代、--host 0.0.0.0 等）可用 --secure-remote 显式启用同一策略。 */
+const REMOTE_CAP = !!argv.tunnel || !!argv['secure-remote'];
 const ALLOW_REMOTE_BYPASS = !!argv['allow-remote-bypass'];
 
 module.exports = {

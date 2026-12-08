@@ -30,7 +30,8 @@ const { globalClients, attach, sseSend } = require('./channel');
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const {
-  auth, createSession, checkSession, destroySession, loginAllowed, loginFailed, loginSucceeded,
+  auth, createSession, checkSession, destroySession, trackSessionClient,
+  loginAllowed, loginFailed, loginSucceeded, clientIp,
   parseCookies, validToken, COOKIE_NAME,
 } = require('./auth');
 const audit = require('./audit');
@@ -57,7 +58,7 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '8mb' }));
 
 app.post('/api/login', (req, res) => {
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   if (!loginAllowed(ip)) {
     audit('login-locked', { ip });
     return res.status(429).json({ error: '失败次数过多，请 60 秒后再试' });
@@ -166,15 +167,21 @@ function handleUpgrade(req, socket, head) {
     return;
   }
   /* WS 鉴权：会话 Cookie（登录后的浏览器）或 query token（脚本/兼容） */
-  const authed = checkSessionAuth(req) || url.searchParams.get('token') === TOKEN;
-  if (!authed) {
+  const sid = parseCookies(req)[COOKIE_NAME];
+  const cookieAuthed = checkSession(sid);
+  if (!cookieAuthed && url.searchParams.get('token') !== TOKEN) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
   }
 
+  const onUpgrade = (ws, clients) => {
+    attach(ws, clients);
+    if (cookieAuthed) trackSessionClient(sid, ws); // 登出时撤销该会话的所有 WS
+  };
+
   if (url.pathname === '/api/sessions/events') {
-    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, globalClients));
+    wss.handleUpgrade(req, socket, head, (ws) => onUpgrade(ws, globalClients));
     return;
   }
   if (url.pathname === '/api/events') {
@@ -186,17 +193,12 @@ function handleUpgrade(req, socket, head) {
     }
     const chat = getChat(chatId, url.searchParams.get('cwd') || '');
     wss.handleUpgrade(req, socket, head, (ws) => {
-      attach(ws, chat.clients);
+      onUpgrade(ws, chat.clients);
       broadcastState(chat); // 首帧与后续广播同一语义：报告进程的实际运行配置
     });
     return;
   }
   socket.destroy();
-}
-
-/** WS 升级请求的会话 Cookie 校验（复用 auth 模块的会话表） */
-function checkSessionAuth(req) {
-  return checkSession(parseCookies(req)[COOKIE_NAME]);
 }
 
 /* --- 发送消息 ---
@@ -217,11 +219,22 @@ app.post('/api/chat', (req, res) => {
   };
 
   /* 远程加固：隧道模式下「全自动」降级为「自动改文件」，除非显式 --allow-remote-bypass */
-  if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS && msg.permissionMode === 'bypassPermissions') {
-    msg.permissionMode = 'acceptEdits';
-    if (!chat._capNotified) {
-      chat._capNotified = true;
-      sseSend(chat, 'notice', { text: '远程访问模式下「全自动」已降级为「自动改文件」（本机加 --allow-remote-bypass 可解除）' });
+  if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS) {
+    if (msg.permissionMode === 'bypassPermissions') {
+      msg.permissionMode = 'acceptEdits';
+      if (!chat._capNotified) {
+        chat._capNotified = true;
+        sseSend(chat, 'notice', { text: '远程访问模式下「全自动」已降级为「自动改文件」（本机加 --allow-remote-bypass 可解除）' });
+      }
+    }
+    /* extraArgs 可携带 --dangerously-skip-permissions 或加载任意 MCP server（=任意命令执行），
+     * 降级模式下整体禁用，否则权限降级形同虚设 */
+    if (msg.extraArgs) {
+      msg.extraArgs = '';
+      if (!chat._argsNotified) {
+        chat._argsNotified = true;
+        sseSend(chat, 'notice', { text: '远程访问模式下额外参数（extraArgs）已被忽略（安全限制）' });
+      }
     }
   }
 
