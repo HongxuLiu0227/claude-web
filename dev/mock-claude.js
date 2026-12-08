@@ -24,6 +24,9 @@ if (process.argv.includes('--mock-fail')) {
 }
 
 const HANG_EXIT = process.argv.includes('--mock-hang-exit');
+// 与 hang 分开：只有显式要求才在 SIGTERM 时输出迟到 result——
+ // 服务退出测试中 mock 必须保持静默，否则写已关闭的管道触发 EPIPE，掩盖清理问题
+const LATE_RESULT = process.argv.includes('--mock-late-result');
 
 // --mock-delay=NNNN：每轮回复前额外等待 N 毫秒（可控时序，供忙时/竞态测试用）
 const DELAY_ARG = process.argv.find((a) => a.startsWith('--mock-delay='));
@@ -42,9 +45,11 @@ if (HANG_EXIT) {
   setInterval(() => { /* keep alive */ }, 60000);
   process.on('SIGTERM', () => {
     logRec({ event: 'sigterm' });
-    // 迟到输出：已被服务端标记退役的进程，其 stdout 必须被隔离，不能影响当前状态
-    emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, num_turns: 1, result: '迟到输出', session_id: SESSION, total_cost_usd: 0 });
-    logRec({ event: 'late-result' });
+    if (LATE_RESULT) {
+      // 迟到输出：已被服务端标记退役的进程，其 stdout 必须被隔离，不能影响当前状态
+      emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, num_turns: 1, result: '迟到输出', session_id: SESSION, total_cost_usd: 0 });
+      logRec({ event: 'late-result' });
+    }
   });
 } else {
   // 记录信号并优雅退出（保证 exit 记录一定写入，供时序断言）

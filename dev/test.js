@@ -36,8 +36,8 @@ async function get(pathname, withAuth = true) {
   return { status: res.status, body: await res.text() };
 }
 
-async function postChat(chatId, text, extra = {}) {
-  const res = await fetch(`${BASE}/api/chat`, {
+async function postChat(chatId, text, extra = {}, base = BASE) {
+  const res = await fetch(`${base}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
     body: JSON.stringify({ chatId, cwd: ROOT, text, ...extra }),
@@ -69,7 +69,7 @@ function pidAlive(pid) {
 }
 
 /* 打开一个 chat 的 SSE 流，返回事件收集器 */
-function openChatStream(chatId) {
+function openChatStream(chatId, base = BASE) {
   const seen = {
     inits: [],        // { argv, pid, session_id }
     results: 0,
@@ -83,9 +83,10 @@ function openChatStream(chatId) {
     close: null,
   };
   (async () => {
-    const es = await fetch(`${BASE}/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}`);
+    const es = await fetch(`${base}/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}`);
     const reader = es.body.getReader();
-    seen.close = () => reader.cancel();
+    // cancel() 的 promise 在服务死亡后可能 reject，必须兜住，否则 unhandled rejection 崩测试进程
+    seen.close = () => { try { reader.cancel().catch(() => {}); } catch { /* ignore */ } };
     const dec = new TextDecoder();
     let buf = '';
     while (true) {
@@ -306,11 +307,11 @@ async function main() {
     {
       const c5 = 'hang-' + Date.now();
       const s = openChatStream(c5);
-      await postChat(c5, 'H1', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' });
+      await postChat(c5, 'H1', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit --mock-late-result' });
       await waitFor(() => s.results >= 1, 15000, 'S5 第一轮');
 
       const startsBefore = readMockLog().filter((r) => r.event === 'start').length;
-      await postChat(c5, 'H2', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' });
+      await postChat(c5, 'H2', { permissionMode: 'plan', extraArgs: '--mock-hang-exit --mock-late-result' });
       await sleep(1000); // SIGTERM 被忽略期间（< 2s SIGKILL 兜底）
       const startsMid = readMockLog().filter((r) => r.event === 'start').length;
       check('S5 旧进程未退出前不起第二个进程', startsMid === startsBefore, `starts ${startsBefore} → ${startsMid}`);
@@ -390,6 +391,41 @@ async function main() {
       check('回收后自动 --resume 恢复', s.inits.length === 2 && s.results === 2, `inits=${s.inits.length} results=${s.results}`);
       check('会话 ID 保持一致', s.inits[0].session_id === s.inits[1].session_id, String(s.inits[1]?.session_id).slice(0, 8));
       s.close();
+    }
+
+    /* ================= 场景 8：服务退出等待子进程清理 ================= */
+    {
+      // 独立的第二个服务实例（自己的临时配置目录），mock 忽略 SIGTERM 且保持静默
+      const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-shutdown-'));
+      const fakeHome2 = path.join(tmp2, 'claude-home');
+      fs.mkdirSync(path.join(fakeHome2, 'projects'), { recursive: true });
+      const port2 = PORT + 1;
+      const base2 = `http://127.0.0.1:${port2}`;
+      const srv2 = spawn(process.execPath, [
+        path.join(ROOT, 'server', 'index.js'),
+        '--port', String(port2), '--open', 'false', '--token', TOKEN,
+      ], {
+        env: { ...process.env, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: fakeHome2, MOCK_LOG },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let ready2 = false;
+      srv2.stdout.on('data', (d) => { if (String(d).includes('ready')) ready2 = true; });
+      await waitFor(() => ready2, 10000, 'S8 第二服务启动');
+
+      const c8 = 'shutdown-' + Date.now();
+      const s8 = openChatStream(c8, base2);
+      await postChat(c8, 'D1', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' }, base2);
+      await waitFor(() => s8.results >= 1, 15000, 'S8 消息完成');
+      const childPid = s8.inits[0].pid;
+      check('S8 子进程在运行中', pidAlive(childPid), `pid=${childPid}`);
+
+      srv2.kill('SIGTERM'); // 服务退出：应等待子进程清理（SIGTERM 被忽略 → 2s SIGKILL 兜底）
+      await waitFor(() => !pidAlive(childPid), 8000, 'S8 子进程清理');
+      check('S8 服务退出后子进程已被清理', !pidAlive(childPid), `pid=${childPid}`);
+      await waitFor(() => !pidAlive(srv2.pid), 8000, 'S8 服务进程退出');
+      check('S8 服务进程已退出', !pidAlive(srv2.pid), `pid=${srv2.pid}`);
+      s8.close();
+      fs.rmSync(tmp2, { recursive: true, force: true });
     }
 
     /* ================= 列表变化推送 ================= */

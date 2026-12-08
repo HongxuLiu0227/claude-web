@@ -46,7 +46,10 @@ interface Store {
   settingsOpen: boolean;
   runningInfo: { startedAt: number; thinkingTokens: number } | null;
   theme: 'light' | 'dark';
-  draft: string; // 输入框草稿（发送被拒/失败时原文恢复到这里供重发）
+  /* 草稿按会话存：发送被拒/失败时原文恢复到「发起会话」的草稿里，
+   * 不覆盖其他会话的输入；draftRevs 是用户输入代际，防止回滚覆盖后来输入的内容 */
+  drafts: Record<string, string>;
+  draftRevs: Record<string, number>;
 }
 
 const defaultSettings: Settings = { model: '', extra: '', defPerm: 'bypassPermissions' };
@@ -75,7 +78,8 @@ export const useStore = create<Store>(() => {
     settingsOpen: false,
     runningInfo: null,
     theme: 'dark',
-    draft: '',
+    drafts: {},
+    draftRevs: {},
   };
 });
 

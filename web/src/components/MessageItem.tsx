@@ -36,7 +36,13 @@ export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; 
       .join('\n\n');
     return (
       <div className="mx-auto max-w-[900px] px-6 py-2 flex justify-end">
-        <div className="max-w-[85%] rounded-[14px_14px_4px_14px] px-4 py-2.5 bg-gradient-to-br from-primary/25 to-primary/10 border border-primary/20">
+        <div className={cn(
+          'max-w-[85%] rounded-[14px_14px_4px_14px] px-4 py-2.5 bg-gradient-to-br from-primary/25 to-primary/10 border',
+          msg.failed ? 'border-destructive/50' : 'border-primary/20',
+        )}>
+          {msg.failed && (
+            <div className="text-[11px] text-destructive mb-1">未发送 · 可复制后重发</div>
+          )}
           <Markdown text={text} />
         </div>
       </div>

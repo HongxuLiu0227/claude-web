@@ -1,20 +1,29 @@
 /* 输入区：自适应高度（上限 240px）、Enter 发送 / Shift+Enter 换行 / 中文输入法保护、
  * hint 一行提示、生成中禁用发送并显示停止按钮。
- * 草稿存在 store（cw draft）：发送被拒/失败时 send() 会把原文恢复回来供重发。 */
+ * 草稿按会话存（store.drafts[chatId]），draftRevs 记录用户输入代际——
+ * 发送被拒/失败时 send() 只在草稿未被改动时还原原文，不会覆盖后来的输入。 */
 import { useRef, useState } from 'react';
 import { ArrowUp, Square } from 'lucide-react';
-import { setState, useStore } from '@/lib/store';
+import { useStore } from '@/lib/store';
 import { send, stop } from '@/lib/stream';
 import { cn } from '@/lib/utils';
 
 export function Composer() {
   const status = useStore((s) => s.status);
   const hint = useStore((s) => s.hint);
-  const draft = useStore((s) => s.draft);
+  const chatId = useStore((s) => s.chatId);
+  const draft = useStore((s) => s.drafts[s.chatId] || '');
   const [composing, setComposing] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
 
   const running = status === 'running' || status === 'starting';
+
+  const setDraft = (v: string) => {
+    useStore.setState((s) => ({
+      drafts: { ...s.drafts, [chatId]: v },
+      draftRevs: { ...s.draftRevs, [chatId]: (s.draftRevs[chatId] || 0) + 1 },
+    }));
+  };
 
   const autoGrow = () => {
     const t = ref.current;
@@ -43,7 +52,7 @@ export function Composer() {
             rows={1}
             placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
             className="w-full resize-none bg-transparent px-4 pt-3 text-[14.5px] leading-6 outline-none placeholder:text-muted-foreground"
-            onChange={(e) => { setState({ draft: e.target.value }); autoGrow(); }}
+            onChange={(e) => { setDraft(e.target.value); autoGrow(); }}
             onCompositionStart={() => setComposing(true)}
             onCompositionEnd={() => setComposing(false)}
             onKeyDown={(e) => {

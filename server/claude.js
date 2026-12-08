@@ -240,16 +240,16 @@ function restartClaude(chat) {
     chat.restartFailTimer = setTimeout(() => {
       if (chat.proc !== old) return; // done 已处理
       // SIGKILL 都等不到退出（POSIX 上不可能，防御性兜底）：
-      // 明确失败、丢弃待发送请求、代际作废，迟到的 exit 不再自动执行
+      // 明确失败、丢弃待发送请求、代际作废，迟到的 exit 不再自动执行。
+      // 关键：不清空 chat.proc——进程未确认死亡前保持跟踪，发送继续被准入层拒绝，绝不双开。
       chat.restartGen++;
       chat.restarting = false;
-      chat.proc = null; // 放弃追踪
       const dropped = chat.pending.length;
       chat.pending.length = 0;
       chat.status = 'error';
       sseSend(chat, 'error', {
         text: '重启失败：旧 claude 进程无法终止（已尝试 SIGKILL）。'
-          + (dropped ? '待发送消息未执行，请重试。' : '请重试。'),
+          + (dropped ? '待发送消息未执行。' : '') + '请关闭会话后重试。',
       });
       broadcastState(chat);
     }, 2000);
@@ -261,21 +261,29 @@ function restartClaude(chat) {
   try { old.kill(); } catch { /* ignore */ }
 }
 
-/** 终止一个 chat 的进程并取消所有待执行任务（关闭会话 / 服务退出用） */
+/** 终止一个 chat 的进程并取消所有待执行任务（关闭会话 / 服务退出用）。
+ * 返回 Promise：进程退出或等待上限（SIGTERM 2s→SIGKILL，再等 0.6s）后兑现。 */
 function terminateChat(chat) {
   cancelRestart(chat);
   clearIdleTimer(chat);
   if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
   chat.pending.length = 0;
   const p = chat.proc;
-  if (!p) return;
+  if (!p) return Promise.resolve();
   chat.proc = null;
   p._retired = true;
-  try { p.stdin.end(); } catch { /* ignore */ }
-  try { p.kill(); } catch { /* ignore */ }
-  // 不响应 SIGTERM 的进程兜底 SIGKILL
-  const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 2000);
-  if (t.unref) t.unref();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    p.once('exit', finish);
+    try { p.stdin.end(); } catch { /* ignore */ }
+    try { p.kill(); } catch { /* ignore */ }
+    // 不响应 SIGTERM 的进程兜底 SIGKILL；再等 0.6s 仍不退出也放弃等待（进程跟踪保留在 p 上）
+    const t1 = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 2000);
+    const t2 = setTimeout(finish, 2600);
+    if (t1.unref) t1.unref();
+    if (t2.unref) t2.unref();
+  });
 }
 
 function spawnClaude(chat) {
@@ -569,8 +577,9 @@ function probeVersion() {
   return versionPromise;
 }
 
+/** 终止所有 chat 的子进程，返回等待全部清理完成（或各自到达上限）的 Promise */
 function shutdownAll() {
-  for (const chat of chats.values()) terminateChat(chat);
+  return Promise.allSettled([...chats.values()].map((chat) => terminateChat(chat)));
 }
 
 module.exports = {

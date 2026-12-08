@@ -272,9 +272,14 @@ async function doctor() {
   return true;
 }
 
+let shutdownStarted = false;
 function shutdown() {
-  shutdownAll();
-  process.exit(0);
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  // 等待子进程清理完成（SIGTERM→SIGKILL 上限 2.6s/chat），兜底 5s 全局上限
+  shutdownAll().then(() => process.exit(0));
+  const t = setTimeout(() => process.exit(0), 5000);
+  if (t.unref) t.unref();
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

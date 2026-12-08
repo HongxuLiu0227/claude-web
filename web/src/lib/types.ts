@@ -43,6 +43,7 @@ export interface Msg {
   blocks?: Block[]; // user/assistant
   text?: string; // system 通知
   isError?: boolean; // system 错误通知
+  failed?: boolean; // user 消息发送失败（被拒/未投送），保留供复制重发
   ts?: string | null;
   model?: string;
 }

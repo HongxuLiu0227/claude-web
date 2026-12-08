@@ -360,23 +360,35 @@ export async function send(text: string) {
   };
 
   const userMsg: Msg = { key: nextKey(), role: 'user', blocks: [{ type: 'text', text }] };
-  setState({
-    messages: [...st.messages, userMsg],
+  const rev0 = st.draftRevs[st.chatId] || 0; // 发送起点的草稿代际
+  useStore.setState((s) => ({
+    messages: [...s.messages, userMsg],
     status: 'running',
     hint: { text: '', isErr: false },
-    draft: '',
-  });
+    drafts: { ...s.drafts, [st.chatId]: '' }, // 清空本会话草稿（程序性，不 bump 代际）
+  }));
   persist();
 
   await connectChatSSE();
 
-  /* 撤回辅助：移除乐观气泡并把原文还给输入框（不清空却不给原文，用户就没法重发） */
+  /* 撤回辅助：绑定到原会话和本次发送。
+   * - 原文始终找回：草稿自发送起未被用户改动 → 还原进 drafts[原会话]（跨会话也安全）；
+   *   用户已输入新内容 → 保留失败气泡（标记「未发送」供复制），绝不覆盖新输入
+   * - 已切走会话：不在新会话的视图/提示里制造任何痕迹 */
   const rollback = (notice: string) => {
-    useStore.setState((s) => ({
-      messages: s.messages.filter((m) => m.key !== userMsg.key),
-      draft: text,
-    }));
-    appendNotice(notice, true);
+    const draftUntouched = (getState().draftRevs[req.chatId] || 0) === rev0;
+    const sameChat = getState().chatId === req.chatId;
+    useStore.setState((s) => {
+      const patch: Partial<ReturnType<typeof getState>> = {};
+      if (draftUntouched) {
+        patch.drafts = { ...s.drafts, [req.chatId]: text };
+        if (sameChat) patch.messages = s.messages.filter((m) => m.key !== userMsg.key);
+      } else if (sameChat) {
+        patch.messages = s.messages.map((m) => (m.key === userMsg.key ? { ...m, failed: true } : m));
+      }
+      return patch;
+    });
+    if (sameChat) appendNotice(notice, true);
   };
 
   if (getState().chatId !== req.chatId) {

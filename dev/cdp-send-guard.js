@@ -152,7 +152,7 @@ const check = (name, ok, detail = '') => {
       await sleep(400);
     };
 
-    /* ================= T5：等待连接期间切换会话 → 不投送、原文还原 ================= */
+    /* ================= T5：等待连接期间切换会话 → 不投送、原文存回原会话草稿、不污染当前会话 ================= */
     await newChat();
     // 同一个同步任务里：点发送 + 立刻切换 chatId——send() 的 await 只能在同步代码之后继续，
     // 这精确构造「connectChatSSE 在途时会话被切换」的竞态
@@ -169,8 +169,34 @@ const check = (name, ok, detail = '') => {
 
     check('T5 消息未进入任何进程', !mockMsgs().includes('T5-不应投送'), mockMsgs().join('|') || '(无 msg 记录)');
     check('T5 消息未发出 POST', await evaluate(`!window.__fetches.some(f => f.body === 'T5-不应投送')`));
-    check('T5 原文还原到输入框', (await draftValue()) === 'T5-不应投送', await draftValue());
-    check('T5 有明确提示', await evaluate(`document.body.innerText.includes('已切换会话，消息未发送')`));
+    check('T5 原文存回原会话草稿（可找回）', await evaluate(`Object.values(window.__cw.useStore.getState().drafts).includes('T5-不应投送')`));
+    check('T5 当前会话输入框未被覆盖', (await draftValue()) === '', await draftValue());
+    check('T5 无跨会话提示污染', await evaluate(`!document.body.innerText.includes('已切换会话，消息未发送')`));
+
+    /* ================= T5b：切到 B 并输入 B 的草稿 → A 的回滚不覆盖 B、不提示到 B ================= */
+    await newChat();
+    await evaluate(`(() => {
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'T5B-原文');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      [...document.querySelectorAll('button')].find(x => x.title === '发送').click();
+      window.__cw.useStore.setState({ chatId: 's:session-b' });
+      return 'ok';
+    })()`);
+    await sleep(300);
+    // 切走后在 B 输入新草稿
+    await evaluate(`(() => {
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'T5B-B的草稿');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return 'ok';
+    })()`);
+    await sleep(2500);
+    check('T5b B 的草稿完整保留', (await draftValue()) === 'T5B-B的草稿', await draftValue());
+    check('T5b A 的原文存回 A 的草稿（可找回）', await evaluate(`Object.values(window.__cw.useStore.getState().drafts).includes('T5B-原文')`));
+    check('T5b 无跨会话提示污染', await evaluate(`!document.body.innerText.includes('已切换会话')`));
 
     /* ================= T6：409 拒绝 → 原文可找回、可重发 ================= */
     await newChat();
@@ -210,6 +236,41 @@ const check = (name, ok, detail = '') => {
     check('T6 被拒消息重发后恰好执行一次', finalMsgs.filter((t) => t === rejected).length === 1, finalMsgs.join('|'));
     check('T6 两条消息最终各执行一次', finalMsgs.filter((t) => t === 'T6-第一条').length === 1
       && finalMsgs.filter((t) => t === 'T6-第二条').length === 1, finalMsgs.join('|'));
+
+    /* ================= T6b：409 等待期间用户输入了新草稿 → 新草稿不被覆盖，旧原文保留为失败气泡 ================= */
+    await newChat();
+    await evaluate(`(() => {
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'T6B-占住');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__cw.useStore.setState({ settings: { model: '', extra: '--mock-delay=4000', defPerm: 'bypassPermissions' } });
+      [...document.querySelectorAll('button')].find(x => x.title === '发送').click();
+      return 'ok';
+    })()`);
+    // 等第一条真正到达服务端进程（mock 日志为准，不用 UI 状态赌时序），再发第二条——
+    // 否则第二条可能因复用已连接的 SSE 先出网，反而先被受理（与 T6 同样的竞速反转）
+    {
+      const t0 = Date.now();
+      while (!mockMsgs().includes('T6B-占住') && Date.now() - t0 < 10000) await sleep(200);
+      if (!mockMsgs().includes('T6B-占住')) throw new Error('T6b 第一条未到达服务端');
+    }
+
+    // 同一个同步任务：发出会被 409 的消息 + 立即在输入框输入新草稿
+    await evaluate(`(() => {
+      window.__cw.useStore.setState({ status: 'idle' });
+      window.__cw.send('T6B-被拒文');
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'T6B-新草稿');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return 'ok';
+    })()`);
+    await sleep(2000);
+    check('T6b 新草稿完整保留（未被旧原文覆盖）', (await draftValue()) === 'T6B-新草稿', await draftValue());
+    check('T6b 旧原文保留为失败气泡（可找回）', await evaluate(`document.body.innerText.includes('T6B-被拒文') && document.body.innerText.includes('未发送')`));
+    check('T6b 被拒文未进入进程', !mockMsgs().includes('T6B-被拒文'), '');
+    check('T6b 有服务端原因提示', await evaluate(`document.body.innerText.includes('正在生成中')`));
 
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
     check('无 JS 异常', jsErrors.length === 0);
