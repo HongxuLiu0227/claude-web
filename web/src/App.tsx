@@ -15,6 +15,7 @@ import { Composer } from '@/components/Composer';
 import { NewChatDialog } from '@/components/NewChatDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { LoginDialog } from '@/components/LoginDialog';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 function boot() {
   initToken();
@@ -42,7 +43,7 @@ function boot() {
   }
 
   void loadSessions();
-  connectGlobalEvents();
+  const globalEvents = connectGlobalEvents();
 
   /* 兜底轮询：SSE 推送之外，可见时每 60s 刷一次列表 */
   const poll = setInterval(() => {
@@ -54,6 +55,8 @@ function boot() {
   return () => {
     clearInterval(poll);
     window.removeEventListener('beforeunload', onUnload);
+    globalEvents.close();
+    closeChatSSE();
   };
 }
 
@@ -64,7 +67,7 @@ function getDefaultPerm() {
 /* 调试/自动化测试钩子（纯本机工具，页面本来就只服务 127.0.0.1） */
 (window as unknown as Record<string, unknown>).__cw = { useStore, send, reconnect: connectChatSSE };
 
-export default function App() {
+function AppContent() {
   useEffect(boot, []);
 
   return (
@@ -81,5 +84,13 @@ export default function App() {
       <SettingsDialog />
       <LoginDialog />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary message="页面暂时无法显示，请重试。">
+      <AppContent />
+    </ErrorBoundary>
   );
 }

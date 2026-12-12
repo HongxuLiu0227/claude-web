@@ -5,6 +5,8 @@
  * 断言：
  *  1. 生成中把权限切到「只读规划」，本轮结束后下拉框不被旧状态回弹
  *  2. 下一条消息在 mock 进程记录中以 --permission-mode plan 的新进程执行
+ *  3. 设置默认 plan 后，新对话不继承上一会话的 bypass，空 WS 首帧也不覆盖默认值
+ *  4. 新对话第一条消息的实际启动参数为 plan
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -70,17 +72,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     });
     await send('Page.enable');
     await send('Runtime.enable');
+    await send('Network.enable');
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     const jsErrors = [];
+    const frames = [];
     ws.addEventListener('message', (e) => {
       const m = JSON.parse(e.data);
       if (m.method === 'Runtime.exceptionThrown') jsErrors.push(JSON.stringify(m.params.exceptionDetails).slice(0, 300));
+      if (m.method === 'Network.webSocketFrameReceived') {
+        try { frames.push(JSON.parse(m.params.response.payloadData)); } catch { /* not JSON */ }
+      }
     });
 
     const evaluate = async (expr) => {
       const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
       if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails).slice(0, 400));
       return r.result.value;
+    };
+    const waitForJs = async (expr, description) => {
+      for (let i = 0; i < 50; i++) {
+        if (await evaluate(expr)) return;
+        await sleep(100);
+      }
+      throw new Error('等待页面状态超时: ' + description);
     };
     /* 真实鼠标点击（Radix 组件需要 pointer/mouse 事件序列） */
     const click = async (findExpr) => {
@@ -91,7 +105,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const r = el.getBoundingClientRect();
         return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2 });
       })()`);
-      if (!rect) return false;
+      if (!rect) throw new Error('未找到点击目标: ' + findExpr);
       const { x, y } = JSON.parse(rect);
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
@@ -173,9 +187,68 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${msg2 ? '✅' : '❌'} 第二条消息已进入进程执行`);
     console.log(`${isNewProc ? '✅' : '❌'} 第二条在新进程运行（配置变更触发重启）`);
     console.log(`${hasPlan ? '✅' : '❌'} 新进程实际 argv 含 --permission-mode plan`, argv2.join(' '));
+
+    /* 设置默认 plan，但把当前会话手动选为 bypass；新对话必须重新采用设置中的默认值。 */
+    await click(`[...document.querySelectorAll('button')].find(x => x.title.startsWith('设置（'))`);
+    await sleep(300);
+    await click(`document.querySelector('[role="dialog"] [role="combobox"]')`);
+    await sleep(200);
+    await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes('只读规划'))`);
+    await waitForJs(`document.querySelector('[role="dialog"] [role="combobox"]').textContent.includes('只读规划') && !document.querySelector('[role="listbox"]')`, '默认权限选择完成');
+    await click(`[...document.querySelectorAll('[role="dialog"] button')].find(x => x.textContent.trim() === '保存')`);
+    await waitForJs(`window.__cw.useStore.getState().settings.defPerm === 'plan' && !document.querySelector('[role="dialog"]')`, '设置保存并关闭弹窗');
+    await click(`document.querySelector('header [role="combobox"]')`);
+    await sleep(200);
+    await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.trim() === '全自动')`);
+    await waitForJs(`window.__cw.useStore.getState().mode === 'bypassPermissions' && !document.querySelector('[role="listbox"]')`, '旧会话切为全自动');
+    const previousMode = await evaluate(`window.__cw.useStore.getState().mode`);
+    const defaultMode = await evaluate(`window.__cw.useStore.getState().settings.defPerm`);
+    const previousChatId = await evaluate(`window.__cw.useStore.getState().chatId`);
+
+    await click(`[...document.querySelectorAll('button')].find(x => x.title === '新建对话')`);
+    await sleep(200);
+    await evaluate(`(() => {
+      const input = [...document.querySelectorAll('input')].find(x => x.placeholder === '/path/to/project');
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(ROOT)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
+    await waitForJs(`window.__cw.useStore.getState().chatId !== ${JSON.stringify(previousChatId)} && !document.querySelector('[role="dialog"]')`, '新对话创建并关闭弹窗');
+    const freshMode = await evaluate(`window.__cw.useStore.getState().mode`);
+
+    // 先连接空会话、等真正的首帧到达，再发送；避免发送快照掩盖首帧回弹问题。
+    const beforeFrames = frames.length;
+    await evaluate(`window.__cw.reconnect()`);
+    let emptyState;
+    for (let i = 0; i < 40; i++) {
+      emptyState = frames.slice(beforeFrames).find((m) => m.k === 'state');
+      if (emptyState) break;
+      await sleep(100);
+    }
+    const modeAfterEmptyState = await evaluate(`document.querySelector('header [role="combobox"]').textContent.trim()`);
+    await typeIn('textarea', 'CDP-PERM 默认权限首条');
+    await waitForJs(`!document.querySelector('button[title="发送"]').disabled && document.querySelector('textarea').value === 'CDP-PERM 默认权限首条'`, '首条消息可发送');
+    await click(`[...document.querySelectorAll('button')].find(x => x.title === '发送')`);
+    if (!(await waitStatus('生成中', 10000))) {
+      const state = await evaluate(`JSON.stringify((({ chatId, mode, status, hint, drafts }) => ({ chatId, mode, status, hint, drafts }))(window.__cw.useStore.getState()))`);
+      throw new Error('默认权限场景未进入生成中: ' + state);
+    }
+    if (!(await waitStatus('空闲', 20000))) throw new Error('默认权限场景未完成');
+    const defaultLog = fs.readFileSync(MOCK_LOG, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+    const defaultMsgs = defaultLog.filter((r) => r.event === 'msg' && r.text === 'CDP-PERM 默认权限首条');
+    const defaultProc = defaultMsgs[0] && defaultLog.find((r) => r.event === 'start' && r.pid === defaultMsgs[0].pid);
+    const defaultArgv = defaultProc?.argv || [];
+    const defaultApplied = defaultMsgs.length === 1
+      && defaultArgv[defaultArgv.indexOf('--permission-mode') + 1] === 'plan';
+    const resetToDefault = previousMode === 'bypassPermissions' && defaultMode === 'plan' && freshMode === 'plan';
+    const emptyStatePreserved = emptyState?.permissionMode === null && modeAfterEmptyState === '只读规划';
+    console.log(`${resetToDefault ? '✅' : '❌'} 新对话采用设置中的 plan，不继承上一会话的全自动`);
+    console.log(`${emptyStatePreserved ? '✅' : '❌'} 空会话首帧 permissionMode=null，页面仍为只读规划`);
+    console.log(`${defaultApplied ? '✅' : '❌'} 新对话首条恰好执行一次，实际 argv 含 --permission-mode plan`, defaultArgv.join(' '));
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
 
-    const pass = notReverted && msg2 && isNewProc && hasPlan && !jsErrors.length;
+    const pass = notReverted && msg2 && isNewProc && hasPlan
+      && resetToDefault && emptyStatePreserved && defaultApplied && !jsErrors.length;
     console.log(pass ? '\n全部通过' : '\n存在失败');
     process.exitCode = pass ? 0 : 1;
   } finally {

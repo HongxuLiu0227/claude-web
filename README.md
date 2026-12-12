@@ -68,6 +68,13 @@ npm run doctor                         # 环境自检：claude 路径 / 版本 /
 - **安全响应头**：Referrer-Policy / X-Frame-Options / nosniff
 - **审计日志**：登录尝试与每条消息都记录在 `~/.claude-web/audit.jsonl`
 
+客户端 IP 只从明确配置的本机代理读取：`--tunnel` 自动信任 Cloudflare 头，
+`--tunnel localtunnel` 使用 XFF 的最右非空地址。普通直连默认忽略转发头。
+自建本机反代可加 `--trust-proxy loopback`；只有入口确实经过 Cloudflare 时才用
+`--trust-proxy cloudflare`（优先读取 `CF-Connecting-IP`）。反代必须覆盖 XFF 或追加
+它看到的客户端地址，多层代理需在最后一层规范化；非回环连接始终不信任这些头。
+`--trust-proxy none` 可禁用代理头信任；代理设置与 `--secure-remote` 权限加固是独立选项。
+
 即便如此，这仍是**个人自用级别**的防护，不要把公网地址发给不信任的人。
 
 ### 开发模式

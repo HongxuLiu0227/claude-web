@@ -129,7 +129,8 @@ export function startNewChat(cwdRaw: string) {
     cost: 0,
     status: 'idle',
     runningInfo: null,
-    modeUserSet: false, // 新对话：用默认权限（state 广播会再同步一次）
+    mode: getState().settings.defPerm || 'bypassPermissions',
+    modeUserSet: false, // 新对话先用本地默认值；进程启动后再同步实际配置
     messages: [],
     histSig: '',
     newChatOpen: false,

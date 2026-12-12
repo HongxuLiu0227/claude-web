@@ -247,10 +247,10 @@ app.post('/api/chat', (req, res) => {
 
   const r = submitMessage(chat, msg);
   if (r && r.ok === false) {
-    audit('chat-rejected', { ip: req.socket.remoteAddress, chatId, reason: r.reason });
+    audit('chat-rejected', { ip: clientIp(req), chatId, reason: r.reason });
     return res.status(409).json({ error: r.reason });
   }
-  audit('chat', { ip: req.socket.remoteAddress, chatId, cwd: chat.cwd, permissionMode: msg.permissionMode, text: msg.text.slice(0, 80) });
+  audit('chat', { ip: clientIp(req), chatId, cwd: chat.cwd, permissionMode: msg.permissionMode, text: msg.text.slice(0, 80) });
   res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
 });
 

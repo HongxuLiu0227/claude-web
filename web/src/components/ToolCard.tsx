@@ -1,6 +1,7 @@
 /* 工具调用卡片：头部（箭头+名称徽章+摘要+三态状态），展开看输入/输出。
  * 新增能力：Edit / Write / MultiEdit 用 react-diff-view 渲染 diff，不再是裸 JSON。 */
 import { useState } from 'react';
+import type { ReactNode } from 'react';
 import { createTwoFilesPatch } from 'diff';
 import { parseDiff, Diff, Hunk } from 'react-diff-view';
 import 'react-diff-view/style/index.css';
@@ -59,21 +60,23 @@ function buildPatches(name: string, input: unknown): Patch[] {
     return [{ file, oldStr: '', newStr: o.content }];
   }
   if (name === 'MultiEdit' && Array.isArray(o.edits)) {
-    return (o.edits as Array<Record<string, unknown>>).map((e) => ({
-      file,
-      oldStr: String(e.old_string ?? ''),
-      newStr: String(e.new_string ?? ''),
-    }));
+    return (o.edits as Array<Record<string, unknown> | null | undefined>)
+      .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object')
+      .map((e) => ({
+        file,
+        oldStr: String(e.old_string ?? ''),
+        newStr: String(e.new_string ?? ''),
+      }));
   }
   return [];
 }
 
-function DiffView({ patch }: { patch: Patch }) {
+function DiffView({ patch, fallback }: { patch: Patch; fallback: ReactNode }) {
   let diffText: string;
   try {
     diffText = createTwoFilesPatch(patch.file, patch.file, patch.oldStr, patch.newStr, '', '', { context: 3 });
   } catch {
-    return null;
+    return fallback;
   }
   // react-diff-view 的解析器不认 createTwoFilesPatch 加的 Index:/=== 头，先剥掉
   const clean = diffText
@@ -84,9 +87,12 @@ function DiffView({ patch }: { patch: Patch }) {
   try {
     files = parseDiff(clean, { nearbySequences: 'zip' });
   } catch {
-    return null;
+    return fallback;
   }
-  const [{ type, hunks }] = files;
+  const file = files[0];
+  // 无变化时解析结果可能没有文件或 hunk，保留原始输入，避免空白或解构异常。
+  if (!file?.hunks?.length) return fallback;
+  const { type, hunks } = file;
   return (
     <Diff
       className="diff"
@@ -113,6 +119,11 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
     ? buildPatches(block.name, block.input)
     : [];
   const showDiff = patches.length > 0;
+  const rawInput = (
+    <pre className="font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all text-foreground/90">
+      {prettyJson(block.input)}
+    </pre>
+  );
 
   const output = block.result ?? '';
   const truncated =
@@ -147,11 +158,21 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
           <div>
             <div className="text-xs text-muted-foreground mb-1">输入</div>
             {showDiff ? (
-              patches.map((p, i) => <DiffView key={i} patch={p} />)
+              patches.map((p, i) => (
+                <DiffView
+                  key={i}
+                  patch={p}
+                  fallback={
+                    patches.length === 1 ? rawInput : (
+                      <pre className="font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all text-foreground/90">
+                        {prettyJson({ file_path: p.file, old_string: p.oldStr, new_string: p.newStr })}
+                      </pre>
+                    )
+                  }
+                />
+              ))
             ) : (
-              <pre className="font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all text-foreground/90">
-                {prettyJson(block.input)}
-              </pre>
+              rawInput
             )}
           </div>
           {hasResult && (

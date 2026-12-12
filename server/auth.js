@@ -7,7 +7,8 @@
  * 密码来源：--password 参数 > CLAUDE_WEB_PASSWORD 环境变量 > 启动时随机 token
  * （随机 token 同时充当密码，日志里打印；本机自动打开的 URL 仍带 token 免登录）。 */
 const crypto = require('crypto');
-const { TOKEN } = require('./config');
+const { isIP } = require('net');
+const { TOKEN, TRUST_PROXY } = require('./config');
 
 const COOKIE_NAME = 'cw_sid';
 const SESSION_TTL = 7 * 24 * 3600e3; // 7 天
@@ -81,14 +82,32 @@ function loginSucceeded(ip) {
   attempts.delete(ip);
 }
 
-/** 真实客户端 IP：经过本地反代（cloudflared 等回连 127.0.0.1）时取 X-Forwarded-For
- * 首跳，否则隧道下所有用户共享一个限流计数，一个人被锁全员被锁 */
+function validIp(value) {
+  if (typeof value !== 'string') return '';
+  const ip = value.trim();
+  if (ip.includes('%')) return ''; // 转发头不接受带网卡作用域的 IPv6 地址
+  const version = isIP(ip);
+  if (!version) return '';
+  // 同一 IPv6 的不同大小写/缩写不能产生多个限流计数。
+  return version === 6 ? new URL(`http://[${ip}]/`).hostname.slice(1, -1) : ip;
+}
+
+/** 客户端 IP：只接受已配置且由回环地址连接的代理。
+ * Cloudflare 模式优先使用其覆盖的 CF-Connecting-IP；其他本机代理必须覆盖 XFF
+ * 或在最右端追加它看到的客户端地址。左侧内容可由访问者伪造，不能用于限流。
+ * 多层代理需由最后一层规范化头部；此处不自动信任任意长度的代理链。 */
 function clientIp(req) {
   const peer = req.socket.remoteAddress || '';
   const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  if (!isLoopback || TRUST_PROXY === 'none') return peer;
+  if (TRUST_PROXY === 'cloudflare') {
+    const cfIp = validIp(req.headers['cf-connecting-ip']);
+    if (cfIp) return cfIp;
+  }
   const xff = req.headers['x-forwarded-for'];
-  if (isLoopback && xff) return String(xff).split(',')[0].trim();
-  return peer;
+  const hops = typeof xff === 'string' ? xff.split(',').map((hop) => hop.trim()).filter(Boolean) : [];
+  // 末跳无效时回退到连接地址，不能继续向左寻找攻击者提供的有效 IP。
+  return validIp(hops[hops.length - 1]) || peer;
 }
 
 function parseCookies(req) {

@@ -300,7 +300,7 @@ export function connectChatSSE(): Promise<void> {
             status: (msg.status as 'idle') || 'idle',
             cost: typeof msg.cost === 'number' ? msg.cost : getState().cost,
             sessionId: (msg.sessionId as string) ?? getState().sessionId,
-            // 服务端广播的是进程实际启动配置；用户显式选择过的模式不覆盖，
+            // null 表示尚无运行进程，保留本地默认值；用户显式选择过的模式也不覆盖，
             // 否则「生成中切 plan → 回合结束 → 旧状态回弹」会吞掉用户选择
             mode: msg.permissionMode && !getState().modeUserSet
               ? (msg.permissionMode as string)

@@ -2,6 +2,7 @@
 import { Virtuoso } from 'react-virtuoso';
 import { useStore } from '@/lib/store';
 import { MessageItem } from './MessageItem';
+import { ErrorBoundary } from './ErrorBoundary';
 
 export function ChatView() {
   const messages = useStore((s) => s.messages);
@@ -21,7 +22,9 @@ export function ChatView() {
       followOutput="auto"
       atBottomThreshold={160}
       itemContent={(index, msg) => (
-        <MessageItem msg={msg} live={running && index === messages.length - 1} />
+        <ErrorBoundary key={msg.key} message="这条消息暂时无法显示，其他消息和输入框仍可使用。">
+          <MessageItem msg={msg} live={running && index === messages.length - 1} />
+        </ErrorBoundary>
       )}
     />
   );

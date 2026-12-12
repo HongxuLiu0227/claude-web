@@ -149,8 +149,8 @@ function broadcastState(chat) {
     sessionId: chat.sessionId,
     cwd: chat.cwd,
     cost: chat.cost,
-    // 有活进程时广播进程的实际启动配置，而不是用户刚选的待应用配置
-    permissionMode: chat.proc && chat.spawnedConfig ? chat.spawnedConfig.permissionMode : chat.permissionMode,
+    // 只有活进程才有实际运行权限；空会话不能用服务端占位值覆盖浏览器的默认选择。
+    permissionMode: chat.proc && chat.spawnedConfig ? chat.spawnedConfig.permissionMode : null,
     model: chat.modelInfo ? chat.modelInfo.id : chat.model,
   });
 }

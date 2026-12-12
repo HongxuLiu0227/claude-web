@@ -45,8 +45,16 @@ const PASSWORD = String(argv.password || process.env.CLAUDE_WEB_PASSWORD || TOKE
 const REMOTE_CAP = !!argv.tunnel || !!argv['secure-remote'];
 const ALLOW_REMOTE_BYPASS = !!argv['allow-remote-bypass'];
 
+/** 只信任明确配置的本机代理。普通直连不读转发头；Cloudflare 专用头不能用于其他代理。 */
+const tunnelProvider = argv.tunnel && argv.tunnel !== 'none' ? String(argv.tunnel).toLowerCase() : '';
+const TRUST_PROXY = String(argv['trust-proxy'] || (tunnelProvider
+  ? (tunnelProvider.startsWith('local') ? 'loopback' : 'cloudflare') : 'none')).toLowerCase();
+if (!['none', 'loopback', 'cloudflare'].includes(TRUST_PROXY)) {
+  throw new Error('--trust-proxy 必须为 none、loopback 或 cloudflare');
+}
+
 module.exports = {
   argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
   PORT, HOST, IDLE_TIMEOUT_MIN, PERMISSION_MODES, TOKEN, PASSWORD,
-  REMOTE_CAP, ALLOW_REMOTE_BYPASS,
+  REMOTE_CAP, ALLOW_REMOTE_BYPASS, TRUST_PROXY,
 };

@@ -13,6 +13,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
 /* 随机端口，避免上次测试的残留进程占端口导致整个套件失败 */
@@ -23,6 +24,14 @@ const IDLE_SEC = 3; // --idle-timeout 0.05 分钟
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-'));
 const FAKE_CLAUDE_HOME = path.join(TMP, 'claude-home');
 const MOCK_LOG = path.join(TMP, 'mock-log.jsonl');
+const AUDIT_LOG = path.join(TMP, '.claude-web', 'audit.jsonl');
+const PRELOAD = path.join(TMP, 'isolated-home.cjs');
+// 审计同样隔离，不能向开发者真实 ~/.claude-web 写入测试消息。
+fs.writeFileSync(PRELOAD, `require('os').homedir = () => ${JSON.stringify(TMP)};\n`);
+const TEST_ENV = {
+  ...process.env,
+  NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --require ${JSON.stringify(PRELOAD)}`,
+};
 
 const results = [];
 function check(name, ok, detail = '') {
@@ -37,10 +46,10 @@ async function get(pathname, withAuth = true) {
   return { status: res.status, body: await res.text() };
 }
 
-async function postChat(chatId, text, extra = {}, base = BASE) {
+async function postChat(chatId, text, extra = {}, base = BASE, forwardedHeaders = {}) {
   const res = await fetch(`${base}/api/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN, ...forwardedHeaders },
     body: JSON.stringify({ chatId, cwd: ROOT, text, ...extra }),
   });
   let body = {};
@@ -123,9 +132,30 @@ function argvHas(argv, flag, value) {
 }
 
 async function main() {
+  /* 信任边界的纯输入测试：不依赖操作系统能否绑定非回环网卡。 */
+  const authSource = fs.readFileSync(path.join(ROOT, 'server/auth.js'), 'utf8');
+  for (const mode of ['none', 'loopback', 'cloudflare']) {
+    const context = {
+      module: { exports: {} }, URL,
+      setInterval: () => ({ unref() {} }),
+      require: (name) => name === './config' ? { TOKEN, TRUST_PROXY: mode } : require(name),
+    };
+    vm.runInNewContext(authSource, context);
+    const ip = (peer, headers) => context.module.exports.clientIp({ socket: { remoteAddress: peer }, headers });
+    const headers = { 'cf-connecting-ip': '203.0.113.8', 'x-forwarded-for': '1.1.1.1, 198.51.100.9' };
+    check(`${mode}: 非回环连接不信任伪造转发头`, ip('192.0.2.4', headers) === '192.0.2.4');
+    const expected = mode === 'none' ? '127.0.0.1' : mode === 'cloudflare' ? '203.0.113.8' : '198.51.100.9';
+    check(`${mode}: 按配置选择客户端地址`, ip('127.0.0.1', headers) === expected);
+    check(`${mode}: 非法末跳不回退到可伪造的首跳`, ip('127.0.0.1', { 'x-forwarded-for': '1.1.1.1, invalid' }) === '127.0.0.1');
+    check(`${mode}: 非法 Cloudflare 地址不抛异常`, ip('127.0.0.1', { 'cf-connecting-ip': 'fe80::1%lo0' }) === '127.0.0.1');
+    if (mode !== 'none') {
+      check(`${mode}: 忽略 XFF 空跳并使用最后一段`, ip('::1', { 'x-forwarded-for': '1.1.1.1, 198.51.100.9, ' }) === '198.51.100.9');
+      check(`${mode}: IPv6 等价写法共享地址`, ip('::1', { 'x-forwarded-for': '2001:0DB8:0:0::1' }) === '2001:db8::1');
+    }
+  }
   fs.mkdirSync(path.join(FAKE_CLAUDE_HOME, 'projects'), { recursive: true });
   const env = {
-    ...process.env,
+    ...TEST_ENV,
     CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'),
     CLAUDE_CONFIG_DIR: FAKE_CLAUDE_HOME,
     MOCK_LOG,
@@ -133,7 +163,7 @@ async function main() {
   const srv = spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
     '--port', String(PORT), '--open', 'false',
-    '--token', TOKEN, '--idle-timeout', String(IDLE_SEC / 60),
+    '--token', TOKEN, '--idle-timeout', String(IDLE_SEC / 60), '--trust-proxy', 'cloudflare',
   ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let ready = false;
@@ -146,6 +176,12 @@ async function main() {
 
   try {
     /* ================= 基础 ================= */
+    {
+      const empty = openChatStream('empty-' + Date.now());
+      await waitFor(() => empty.states.length > 0, 5000, '未启动会话首帧');
+      check('未启动会话不广播占位权限', empty.states.length > 0 && empty.perms[0] === null);
+      empty.close();
+    }
     const noAuth = await get('/api/sessions', false);
     check('无 token 被拒（401）', noAuth.status === 401, `HTTP ${noAuth.status}`);
     const withAuth = await get('/api/sessions');
@@ -225,6 +261,43 @@ async function main() {
       check('不同 XFF IP 可正常登录', goodOther.status === 200, `HTTP ${goodOther.status}`);
     }
 
+    /* ---- 攻击者轮换 XFF 前缀不能绕过限流，CF 头优先于 XFF ---- */
+    {
+      const login = (headers, password = 'wrong') => fetch(`${BASE}/api/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ password }),
+      });
+      const xffStatuses = [];
+      for (let i = 1; i <= 6; i++) {
+        xffStatuses.push((await login({ 'X-Forwarded-For': `192.0.2.${i}, 198.51.100.40` })).status);
+      }
+      check('伪造 XFF 前缀轮换仍在第六次被锁定', xffStatuses.join(',') === '401,401,401,401,401,429', xffStatuses.join(','));
+      const cfStatuses = [];
+      for (let i = 1; i <= 6; i++) {
+        cfStatuses.push((await login({ 'CF-Connecting-IP': '203.0.113.40', 'X-Forwarded-For': `192.0.2.${i}` })).status);
+      }
+      check('Cloudflare 客户端 IP 不随伪造 XFF 改变', cfStatuses.join(',') === '401,401,401,401,401,429', cfStatuses.join(','));
+      const other = await login({ 'CF-Connecting-IP': '203.0.113.41', 'X-Forwarded-For': '198.51.100.40' }, TOKEN);
+      check('Cloudflare 另一客户端仍可登录', other.status === 200);
+    }
+
+    /* ---- 成功及被拒的聊天审计使用与登录相同的客户端 IP ---- */
+    {
+      const chatId = 'audit-' + Date.now();
+      const stream = openChatStream(chatId);
+      const accepted = await postChat(chatId, 'AUDIT-FIRST', { permissionMode: 'plan' }, BASE,
+        { 'CF-Connecting-IP': '203.0.113.60', 'X-Forwarded-For': '1.1.1.1, 198.51.100.60' });
+      const rejected = await postChat(chatId, 'AUDIT-REJECTED', { permissionMode: 'plan' }, BASE,
+        { 'X-Forwarded-For': '2.2.2.2, 198.51.100.60' });
+      const records = fs.readFileSync(AUDIT_LOG, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+      check('成功消息审计记录 Cloudflare 客户端 IP', accepted.status === 200
+        && records.some((r) => r.event === 'chat' && r.chatId === chatId && r.ip === '203.0.113.60'));
+      check('被拒消息审计记录 XFF 最右客户端 IP', rejected.status === 409
+        && records.some((r) => r.event === 'chat-rejected' && r.chatId === chatId && r.ip === '198.51.100.60'));
+      await waitFor(() => stream.results >= 1, 15000, '审计测试消息完成');
+      stream.close();
+    }
+
     /* ---- 登出撤销已建立的 WebSocket ---- */
     {
       // 用独立 XFF IP 登录，避开前面限流测试对 127.0.0.1 的锁定
@@ -257,7 +330,7 @@ async function main() {
         path.join(ROOT, 'server', 'index.js'),
         '--port', String(port3), '--open', 'false', '--token', TOKEN, '--tunnel', 'none',
       ], {
-        env: { ...process.env, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: path.join(tmp3, 'claude-home'), MOCK_LOG },
+        env: { ...TEST_ENV, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: path.join(tmp3, 'claude-home'), MOCK_LOG },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let ready3 = false;
@@ -525,7 +598,7 @@ async function main() {
         path.join(ROOT, 'server', 'index.js'),
         '--port', String(port2), '--open', 'false', '--token', TOKEN,
       ], {
-        env: { ...process.env, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: fakeHome2, MOCK_LOG },
+        env: { ...TEST_ENV, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: fakeHome2, MOCK_LOG },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let ready2 = false;
@@ -569,8 +642,12 @@ async function main() {
     }
   } finally {
     srv.kill();
-    // 残留 mock 进程（hang-exit 的忽略 SIGTERM）清掉再删临时目录，避免 rmSync 竞争
-    try { spawn('pkill', ['-9', '-f', 'mock-claude.js'], { stdio: 'ignore' }); } catch { /* ignore */ }
+    await waitFor(() => !pidAlive(srv.pid), 8000, '测试服务清理');
+    // 仅清理本次测试日志记录的子进程，不能杀掉其他并行测试的 mock。
+    const exited = new Set(readMockLog().filter((r) => r.event === 'exit').map((r) => r.pid));
+    for (const pid of new Set(readMockLog().filter((r) => r.event === 'start').map((r) => r.pid))) {
+      if (!exited.has(pid) && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+    }
     await sleep(500);
     for (let i = 0; i < 5; i++) {
       try { fs.rmSync(TMP, { recursive: true, force: true }); break; } catch { await sleep(300); }
