@@ -108,7 +108,15 @@ export function Sidebar() {
                     : 'hover:bg-accent/60 border border-transparent',
                 )}
               >
-                <div className="text-xs truncate">{s.title}</div>
+                <div className="flex items-center gap-1.5">
+                  {(s.activeStatus === 'running' || s.activeStatus === 'starting') && (
+                    <span
+                      className="run-dot shrink-0"
+                      title={s.activeStatus === 'starting' ? '启动中' : '生成中'}
+                    />
+                  )}
+                  <div className="text-xs truncate flex-1">{s.title}</div>
+                </div>
                 <div className="text-[11px] text-muted-foreground mt-0.5">
                   {timeAgo(s.mtime)} · {s.msgs} 条
                 </div>

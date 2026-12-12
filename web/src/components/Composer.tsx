@@ -2,7 +2,7 @@
  * hint 一行提示、生成中禁用发送并显示停止按钮。
  * 草稿按会话存（store.drafts[chatId]），draftRevs 记录用户输入代际——
  * 发送被拒/失败时 send() 只在草稿未被改动时还原原文，不会覆盖后来的输入。 */
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Square } from 'lucide-react';
 import { useStore } from '@/lib/store';
 import { send, stop } from '@/lib/stream';
@@ -25,12 +25,13 @@ export function Composer() {
     }));
   };
 
-  const autoGrow = () => {
+  /* 草稿清空（发送成功）、失败还原或切换会话时同步输入框高度 */
+  useLayoutEffect(() => {
     const t = ref.current;
     if (!t) return;
     t.style.height = 'auto';
     t.style.height = Math.min(t.scrollHeight, 240) + 'px';
-  };
+  }, [draft]);
 
   const doSend = async () => {
     const value = draft.trim();
@@ -52,7 +53,7 @@ export function Composer() {
             rows={1}
             placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
             className="w-full resize-none bg-transparent px-4 pt-3 text-[14.5px] leading-6 outline-none placeholder:text-muted-foreground"
-            onChange={(e) => { setDraft(e.target.value); autoGrow(); }}
+            onChange={(e) => setDraft(e.target.value)}
             onCompositionStart={() => setComposing(true)}
             onCompositionEnd={() => setComposing(false)}
             onKeyDown={(e) => {

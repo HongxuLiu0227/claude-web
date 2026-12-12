@@ -32,7 +32,7 @@ const http = require('http');
 const {
   auth, createSession, checkSession, destroySession, trackSessionClient,
   loginAllowed, loginFailed, loginSucceeded, clientIp,
-  parseCookies, validToken, COOKIE_NAME,
+  parseCookies, safeEqual, validToken, allowedWsOrigin, COOKIE_NAME,
 } = require('./auth');
 const audit = require('./audit');
 const { startTunnel } = require('./tunnel');
@@ -64,7 +64,7 @@ app.post('/api/login', (req, res) => {
     return res.status(429).json({ error: '失败次数过多，请 60 秒后再试' });
   }
   const password = String((req.body || {}).password || '');
-  if (password !== PASSWORD) {
+  if (!safeEqual(password, PASSWORD)) {
     loginFailed(ip);
     audit('login-failed', { ip });
     return res.status(401).json({ error: '密码错误' });
@@ -78,7 +78,11 @@ app.post('/api/login', (req, res) => {
 });
 
 app.post('/api/logout', (req, res) => {
-  destroySession(parseCookies(req)[COOKIE_NAME]);
+  const sid = parseCookies(req)[COOKIE_NAME];
+  destroySession(sid);
+  const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted;
+  res.set('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`);
+  if (sid) audit('logout', { ip: clientIp(req) });
   res.json({ ok: true });
 });
 
@@ -138,12 +142,24 @@ app.get('/api/bootstrap', async (req, res) => {
     home: os.homedir(),
     permissionModes: PERMISSION_MODES,
     platform: process.platform,
+    remoteCap: REMOTE_CAP,
+    cookieAuth: checkSession(parseCookies(req)[COOKIE_NAME]),
   });
 });
 
 /* --- 会话列表 --- */
 app.get('/api/sessions', (req, res) => {
-  res.json({ sessions: scanSessions(), claudeHome: CLAUDE_HOME });
+  const activeBySession = new Map();
+  for (const chat of chats.values()) {
+    if (chat.status !== 'running' && chat.status !== 'starting') continue;
+    if (chat.sessionId) activeBySession.set(chat.sessionId, chat.status);
+    if (chat.id.startsWith('s:')) activeBySession.set(chat.id.slice(2), chat.status);
+  }
+  const sessions = scanSessions().map((s) => {
+    const activeStatus = activeBySession.get(s.id);
+    return activeStatus ? { ...s, activeStatus } : s;
+  });
+  res.json({ sessions, claudeHome: CLAUDE_HOME });
 });
 
 /* --- 单个会话内容 --- */
@@ -166,10 +182,15 @@ function handleUpgrade(req, socket, head) {
     socket.destroy();
     return;
   }
+  if (!allowedWsOrigin(req)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   /* WS 鉴权：会话 Cookie（登录后的浏览器）或 query token（脚本/兼容） */
   const sid = parseCookies(req)[COOKIE_NAME];
   const cookieAuthed = checkSession(sid);
-  if (!cookieAuthed && url.searchParams.get('token') !== TOKEN) {
+  if (!cookieAuthed && !validToken(url.searchParams.get('token') || '')) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
@@ -194,6 +215,11 @@ function handleUpgrade(req, socket, head) {
     const chat = getChat(chatId, url.searchParams.get('cwd') || '');
     wss.handleUpgrade(req, socket, head, (ws) => {
       onUpgrade(ws, chat.clients);
+      ws.on('close', () => {
+        if (!chat.proc && !chat.restarting && !chat.clients.size && !chat.sessionId && chats.get(chat.id) === chat) {
+          chats.delete(chat.id);
+        }
+      });
       broadcastState(chat); // 首帧与后续广播同一语义：报告进程的实际运行配置
     });
     return;
@@ -273,6 +299,9 @@ app.post('/api/close', (req, res) => {
 
 /* --- 选择文件夹 --- */
 app.post('/api/pick-folder', async (req, res) => {
+  if (REMOTE_CAP) {
+    return res.status(403).json({ error: '远程访问模式不支持本机目录选择弹窗，请手动输入或选择最近目录' });
+  }
   const picked = await pickFolder();
   res.json({ path: picked || null });
 });

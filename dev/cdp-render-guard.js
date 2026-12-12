@@ -145,6 +145,22 @@ server.on('upgrade', (req, socket, head) => {
   await waitFor(() => wss.clients.size === 1, '仅重建一条推送连接');
   assert(await evaluate("document.querySelector('textarea').value === '保留草稿'"));
   console.log('✅ 页面异常重试后恢复，旧 WS 已关闭且未累积连接，草稿保留');
+
+  // 多行草稿撑高输入框后，程序性清空草稿（模拟发送）必须自动回缩高度。
+  const baseH = await evaluate(`(() => {
+    window.__cw.useStore.setState((s) => ({ drafts: { ...s.drafts, 'render-test': '' } }));
+    return true;
+  })()`).then(() => sleep(100)).then(() => evaluate("document.querySelector('textarea').getBoundingClientRect().height"));
+  const tallH = await evaluate(`(() => {
+    window.__cw.useStore.setState((s) => ({ drafts: { ...s.drafts, 'render-test': 'a\\nb\\nc\\nd\\ne\\nf' } }));
+    return true;
+  })()`).then(() => sleep(100)).then(() => evaluate("document.querySelector('textarea').getBoundingClientRect().height"));
+  const shrunkH = await evaluate(`(() => {
+    window.__cw.useStore.setState((s) => ({ drafts: { ...s.drafts, 'render-test': '' } }));
+    return true;
+  })()`).then(() => sleep(100)).then(() => evaluate("document.querySelector('textarea').getBoundingClientRect().height"));
+  assert(tallH > baseH + 40 && Math.abs(shrunkH - baseH) <= 2, `heights: base=${baseH} tall=${tallH} shrunk=${shrunkH}`);
+  console.log('✅ 多行草稿清空后输入框高度自动回缩');
   await cdp('Browser.close').catch(() => {});
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
   if (ws) ws.terminate();

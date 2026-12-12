@@ -393,6 +393,7 @@ function spawnClaude(chat) {
       }
     }
     broadcastState(chat);
+    if (wasActive && (chat.sessionId || chat.id.startsWith('s:'))) broadcastSessionsChanged();
     log('exit', chat.id, code, signal);
   });
 
@@ -451,6 +452,7 @@ function writeUserMessage(chat, text) {
     log('send', chat.id, line.length + 'B', 'ready=' + chat.ready);
     chat.status = 'running';
     broadcastState(chat);
+    if (chat.sessionId || chat.id.startsWith('s:')) broadcastSessionsChanged();
     return true;
   } catch (err) {
     sseSend(chat, 'error', { text: '写入失败：' + err.message });

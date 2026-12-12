@@ -8,6 +8,8 @@ export interface BootInfo {
   home: string;
   permissionModes: string[];
   platform: string;
+  remoteCap?: boolean;
+  cookieAuth?: boolean;
 }
 
 export interface SessionMeta {
@@ -18,6 +20,7 @@ export interface SessionMeta {
   size: number;
   msgs: number;
   model: string | null;
+  activeStatus?: 'running' | 'starting';
 }
 
 export type Status = 'idle' | 'starting' | 'running' | 'error';

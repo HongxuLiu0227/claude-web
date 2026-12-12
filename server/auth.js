@@ -124,8 +124,33 @@ function parseCookies(req) {
   return out;
 }
 
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 function validToken(t) {
-  return !!t && t === TOKEN;
+  return safeEqual(t, TOKEN);
+}
+
+/** 校验 WebSocket 升级请求的 Origin，防跨站 WebSocket 劫持（CSWSH）。
+ * 非浏览器客户端（无 Origin 头）放行；浏览器请求必须与 Host（或已信任代理的 X-Forwarded-Host）一致。 */
+function allowedWsOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  let originHost = '';
+  try { originHost = new URL(origin).host.toLowerCase(); } catch { return false; }
+  const host = String(req.headers.host || '').toLowerCase();
+  if (host && originHost === host) return true;
+  const peer = req.socket.remoteAddress || '';
+  const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  if (isLoopback && TRUST_PROXY !== 'none' && typeof req.headers['x-forwarded-host'] === 'string') {
+    const xfh = req.headers['x-forwarded-host'].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean).pop();
+    if (xfh && originHost === xfh) return true;
+  }
+  return false;
 }
 
 /** API 鉴权中间件：会话 Cookie 或 Bearer/query 令牌，二选一通过即可 */
@@ -140,5 +165,5 @@ function auth(req, res, next) {
 module.exports = {
   auth, createSession, checkSession, destroySession, trackSessionClient,
   loginAllowed, loginFailed, loginSucceeded, clientIp,
-  parseCookies, validToken, COOKIE_NAME,
+  parseCookies, safeEqual, validToken, allowedWsOrigin, COOKIE_NAME,
 };

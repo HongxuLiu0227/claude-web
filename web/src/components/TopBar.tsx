@@ -1,7 +1,8 @@
 /* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
-import { Menu, Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { LogOut, Menu, Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
+import { closeChatSSE } from '@/lib/stream';
 import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import {
@@ -35,6 +36,13 @@ export function TopBar() {
   const mode = useStore((s) => s.mode);
   const theme = useStore((s) => s.theme);
   const permModes = useStore((s) => s.boot?.permissionModes ?? DEFAULT_PERMS);
+  const cookieAuth = useStore((s) => !!s.boot?.cookieAuth);
+
+  const logout = async () => {
+    setState({ loginRequired: true });
+    closeChatSSE();
+    try { await fetch('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
+  };
 
   const busy = status === 'running' || status === 'starting';
 
@@ -111,6 +119,17 @@ export function TopBar() {
         >
           <SettingsIcon size={16} />
         </button>
+
+        {cookieAuth && (
+          <button
+            type="button"
+            className="text-muted-foreground hover:text-destructive transition-colors"
+            onClick={() => void logout()}
+            title="退出登录"
+          >
+            <LogOut size={16} />
+          </button>
+        )}
       </div>
     </header>
   );

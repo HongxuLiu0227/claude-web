@@ -2,7 +2,7 @@
 import { api } from './api';
 import { getState, LS, nextKey, setState } from './store';
 import type { Msg, SessionMeta } from './types';
-import { closeChatSSE } from './stream';
+import { closeChatSSE, connectChatSSE } from './stream';
 
 export function setHint(text: string, isErr = false) {
   setState({ hint: { text, isErr } });
@@ -55,12 +55,16 @@ function assignKeys(items: Array<Omit<Msg, 'key'>>): Msg[] {
   return items.map((m) => ({ ...m, key: nextKey() }));
 }
 
+let openSeq = 0;
+
 export async function openSession(s: { id: string; cwd?: string }) {
   const st = getState();
   if (st.status === 'running' && !confirm('当前还有回复在进行，切换后原对话仍在后台跑。确定切换？')) return;
+  const seq = ++openSeq;
   setHint('读取会话…');
   try {
     const data = await api<SessionData>('/api/session?id=' + encodeURIComponent(s.id));
+    if (seq !== openSeq) return;
     const items = data.items || [];
     closeChatSSE();
     setState({
@@ -77,7 +81,10 @@ export async function openSession(s: { id: string; cwd?: string }) {
       sidebarOpen: false,
     });
     persist();
+    // 主动连上该会话事件流，切回运行中会话或多标签页查看时立即同步状态与流式输出
+    void connectChatSSE();
   } catch (e) {
+    if (seq !== openSeq) return;
     setHint('读取会话失败（记录可能已被清理）：' + (e as Error).message, true);
     setState({ messages: [] });
   }
@@ -119,6 +126,7 @@ export function recentCwds(): string[] {
 export function startNewChat(cwdRaw: string) {
   const cwd = cwdRaw.trim().replace(/^["']|["']$/g, '');
   if (!cwd) return;
+  openSeq++;
   const list = [cwd, ...LS.get<string[]>('recentCwds', []).filter((c) => c !== cwd)].slice(0, 12);
   LS.set('recentCwds', list);
   closeChatSSE();

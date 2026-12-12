@@ -27,6 +27,7 @@ export function NewChatDialog() {
     }
   }, [open, cwd, boot]);
 
+  const remoteCap = !!boot?.remoteCap;
   const recents = open ? recentCwds() : [];
 
   const browse = async () => {
@@ -64,9 +65,11 @@ export function NewChatDialog() {
             className="font-mono text-xs bg-secondary border-border"
             autoFocus
           />
-          <Button type="button" variant="outline" onClick={() => void browse()} className="shrink-0 border-border">
-            <FolderOpen size={14} className="mr-1.5" /> 浏览…
-          </Button>
+          {!remoteCap && (
+            <Button type="button" variant="outline" onClick={() => void browse()} className="shrink-0 border-border">
+              <FolderOpen size={14} className="mr-1.5" /> 浏览…
+            </Button>
+          )}
         </div>
 
         {recents.length > 0 && (

@@ -215,9 +215,15 @@ async function main() {
       const withCookie = await fetch(`${BASE}/api/sessions`, { headers: { Cookie: cookie } });
       check('会话 Cookie 可访问 API（无需 token）', withCookie.status === 200, `HTTP ${withCookie.status}`);
 
+      const bootWithCookie = await (await fetch(`${BASE}/api/bootstrap`, { headers: { Cookie: cookie } })).json();
+      check('Cookie 登录态 bootstrap 标记 cookieAuth=true', bootWithCookie.cookieAuth === true && bootWithCookie.remoteCap === false);
+
       const logout = await fetch(`${BASE}/api/logout`, { method: 'POST', headers: { Cookie: cookie } });
+      const clearCookie = logout.headers.get('set-cookie') || '';
       const afterLogout = await fetch(`${BASE}/api/sessions`, { headers: { Cookie: cookie } });
-      check('登出后会话失效', logout.status === 200 && afterLogout.status === 401, `${logout.status} → ${afterLogout.status}`);
+      check('登出清除 Cookie 且会话失效',
+        logout.status === 200 && clearCookie.includes('cw_sid=;') && clearCookie.includes('Max-Age=0') && afterLogout.status === 401,
+        `${logout.status} → ${afterLogout.status}`);
     }
 
     /* ---- 登录限流（5 次失败锁 60s） ---- */
@@ -320,6 +326,54 @@ async function main() {
       check('登出后 WebSocket 被撤销', closed, '');
     }
 
+    /* ---- WebSocket Origin 校验（防 CSWSH） ---- */
+    {
+      const wsBad = new WebSocket(BASE.replace(/^http/, 'ws') + `/api/sessions/events?token=${TOKEN}`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      const badRejected = await Promise.race([
+        new Promise((r) => {
+          wsBad.onopen = () => { try { wsBad.close(); } catch { /* ignore */ } r(false); };
+          wsBad.onerror = () => r(true);
+        }),
+        sleep(5000).then(() => false),
+      ]);
+      check('跨站 Origin 的 WebSocket 被拒绝', badRejected, '');
+
+      const wsGood = new WebSocket(BASE.replace(/^http/, 'ws') + `/api/sessions/events?token=${TOKEN}`, {
+        headers: { Origin: BASE },
+      });
+      const goodAllowed = await Promise.race([
+        new Promise((r) => {
+          wsGood.onopen = () => { try { wsGood.close(); } catch { /* ignore */ } r(true); };
+          wsGood.onerror = () => r(false);
+        }),
+        sleep(5000).then(() => false),
+      ]);
+      check('同源 Origin 的 WebSocket 正常放行', goodAllowed, '');
+    }
+
+    /* ---- /api/sessions 返回运行中会话的 activeStatus ---- */
+    {
+      const sid = 'sess-active-' + Date.now();
+      const projDir = path.join(FAKE_CLAUDE_HOME, 'projects', 'p-active');
+      fs.mkdirSync(projDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(projDir, `${sid}.jsonl`),
+        JSON.stringify({ type: 'user', sessionId: sid, cwd: ROOT, message: { role: 'user', content: 'hi' } }) + '\n',
+      );
+      const chatId = 's:' + sid;
+      const sAct = openChatStream(chatId);
+      await postChat(chatId, 'ACTIVE-1', { sessionId: sid, permissionMode: 'bypassPermissions', extraArgs: '--mock-delay=1500' });
+      await waitFor(() => sAct.states.includes('running'), 5000, '会话进入 running');
+      const during = JSON.parse((await get('/api/sessions')).body).sessions.find((x) => x.id === sid);
+      check('运行中会话在 /api/sessions 标记 activeStatus=running', during?.activeStatus === 'running', String(during?.activeStatus));
+      await waitFor(() => sAct.results >= 1, 15000, 'activeStatus 测试完成');
+      const after = JSON.parse((await get('/api/sessions')).body).sessions.find((x) => x.id === sid);
+      check('回合结束后 /api/sessions 清除 activeStatus', !after?.activeStatus, String(after?.activeStatus));
+      sAct.close();
+    }
+
     /* ---- 远程加固：隧道模式下「全自动」降级 ---- */
     {
       const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-cap-'));
@@ -336,6 +390,11 @@ async function main() {
       let ready3 = false;
       srv3.stdout.on('data', (d) => { if (String(d).includes('ready')) ready3 = true; });
       await waitFor(() => ready3, 10000, '降级测试服务启动');
+
+      const boot3 = await (await fetch(`${base3}/api/bootstrap`, { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
+      check('远程模式 bootstrap 标记 remoteCap=true', boot3.remoteCap === true);
+      const pick3 = await fetch(`${base3}/api/pick-folder`, { method: 'POST', headers: { Authorization: 'Bearer ' + TOKEN } });
+      check('远程模式禁用本机 pick-folder（403）', pick3.status === 403, `HTTP ${pick3.status}`);
 
       const c9 = 'cap-' + Date.now();
       const s9 = openChatStream(c9, base3);
