@@ -4,15 +4,17 @@ import { useStore } from '@/lib/store';
 
 export function RunningIndicator() {
   const info = useStore((s) => s.runningInfo);
-  const [, tick] = useState(0);
+  const startedAt = info?.startedAt ?? null;
+  const [now, setNow] = useState<number | null>(null);
 
   useEffect(() => {
-    const t = setInterval(() => tick((n) => n + 1), 1000);
+    if (startedAt === null) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [startedAt]);
 
   if (!info) return null;
-  const secs = Math.round((Date.now() - info.startedAt) / 1000);
+  const secs = now !== null ? Math.max(0, Math.round((now - info.startedAt) / 1000)) : 0;
   let label = 'Claude 正在工作…';
   if (secs >= 2) label += ` ${secs}s`;
   if (info.thinkingTokens) label += ` · 思考 ${info.thinkingTokens.toLocaleString()} tokens`;
