@@ -21,7 +21,7 @@ const {
   PORT, HOST, PERMISSION_MODES, TOKEN, PASSWORD,
   REMOTE_CAP, ALLOW_REMOTE_BYPASS,
 } = require('./config');
-const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
+const { scanSessions, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
 const {
   CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
@@ -167,6 +167,37 @@ app.get('/api/session', (req, res) => {
   const data = readSession(String(req.query.id || ''));
   if (!data) return res.status(404).json({ error: '找不到该会话记录' });
   res.json(data);
+});
+
+/* --- 重命名历史会话（自定义标题落盘 ~/.claude-web/titles.json，不改动原 .jsonl） --- */
+app.post('/api/session/rename', (req, res) => {
+  const body = req.body || {};
+  const id = String(body.id || '');
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return res.status(400).json({ error: '会话 ID 无效' });
+  const r = renameSession(id, body.title);
+  if (!r) return res.status(404).json({ error: '找不到该会话记录' });
+  audit('session-rename', { ip: clientIp(req), sessionId: id, title: r.customTitle || '' });
+  res.json({ ok: true, ...r });
+});
+
+/* --- 删除历史会话（先终止关联活跃子进程，再删 .jsonl 与自定义标题） --- */
+app.post('/api/session/delete', async (req, res) => {
+  const id = String((req.body || {}).id || '');
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return res.status(400).json({ error: '会话 ID 无效' });
+  const matching = [...chats.values()].filter((c) => c.id === 's:' + id || c.sessionId === id);
+  await Promise.allSettled(matching.map(async (c) => {
+    await terminateChat(c);
+    c.restarting = false;
+    c.ready = false;
+    c.spawnedConfig = null;
+    c.status = 'idle';
+    for (const ws of c.clients) { try { ws.close(); } catch { /* ignore */ } }
+    chats.delete(c.id);
+  }));
+  const ok = deleteSessionFile(id);
+  if (!ok) return res.status(404).json({ error: '找不到该会话记录' });
+  audit('session-delete', { ip: clientIp(req), sessionId: id });
+  res.json({ ok: true });
 });
 
 /* --- 实时事件通道（WebSocket，见文件头说明） ---

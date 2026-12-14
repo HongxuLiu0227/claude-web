@@ -48,6 +48,8 @@ function historySig(items: unknown[]): string {
 interface SessionData {
   id: string;
   cwd: string;
+  model?: string | null;
+  contextTokens?: number;
   items: Array<Omit<Msg, 'key'>>;
 }
 
@@ -71,7 +73,10 @@ export async function openSession(s: { id: string; cwd?: string }) {
       chatId: 's:' + s.id,
       sessionId: s.id,
       cwd: data.cwd || s.cwd || '',
+      modelId: data.model || '',
       cost: 0,
+      contextTokens: typeof data.contextTokens === 'number' ? data.contextTokens : 0,
+      contextWindow: 0,
       status: 'idle',
       procAlive: false,
       runningInfo: null,
@@ -111,6 +116,7 @@ export async function reloadOpenSession() {
     while (i < old.length && i < items.length && strip(old[i]) === strip(items[i])) i++;
     setState({
       histSig: sig,
+      contextTokens: typeof data.contextTokens === 'number' ? data.contextTokens : st.contextTokens,
       messages: [...old.slice(0, i), ...assignKeys(items.slice(i))],
     });
   } catch { /* 网络抖动就等下一次通知 */ }
@@ -136,6 +142,8 @@ export function startNewChat(cwdRaw: string) {
     cwd,
     sessionId: null,
     cost: 0,
+    contextTokens: 0,
+    contextWindow: 0,
     status: 'idle',
     procAlive: false,
     runningInfo: null,
@@ -147,4 +155,59 @@ export function startNewChat(cwdRaw: string) {
     hint: { text: '', isErr: false },
   });
   persist();
+}
+
+/* 重命名会话（空字符串恢复自动标题） */
+export async function renameSession(id: string, title: string) {
+  const clean = title.trim();
+  try {
+    await api('/api/session/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, title: clean }),
+    });
+    await loadSessions();
+  } catch (e) {
+    setHint('重命名失败：' + (e as Error).message, true);
+  }
+}
+
+/* 删除历史会话（若当前正打开该会话则清空视图回到欢迎页） */
+export async function deleteSession(id: string) {
+  try {
+    await api('/api/session/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    const st = getState();
+    const isCurrent = st.sessionId === id || st.chatId === 's:' + id;
+    if (isCurrent) {
+      openSeq++;
+      closeChatSSE();
+      setState({
+        chatId: '',
+        sessionId: null,
+        cost: 0,
+        contextTokens: 0,
+        contextWindow: 0,
+        status: 'idle',
+        procAlive: false,
+        runningInfo: null,
+        messages: [],
+        histSig: '',
+        sessions: st.sessions.filter((s) => s.id !== id),
+        hint: { text: '会话已删除', isErr: false },
+      });
+      persist();
+    } else {
+      setState({
+        sessions: st.sessions.filter((s) => s.id !== id),
+        hint: { text: '会话已删除', isErr: false },
+      });
+    }
+    void loadSessions();
+  } catch (e) {
+    setHint('删除会话失败：' + (e as Error).message, true);
+  }
 }

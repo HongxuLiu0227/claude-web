@@ -1,9 +1,9 @@
-/* 侧边栏：按 cwd 分组的历史会话列表（组头 sticky）、客户端搜索、底部 Claude 版本。
+/* 侧边栏：按 cwd 分组的历史会话列表（组头 sticky）、重命名与两步确认删除、客户端搜索、底部 Claude 版本。
  * 移动端变抽屉：覆盖层 + 滑出面板（860px 断点，用 md: 实现）。 */
 import { useMemo, useState } from 'react';
-import { Plus, Search, X } from 'lucide-react';
+import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { setState, useStore } from '@/lib/store';
-import { openSession } from '@/lib/sessions';
+import { deleteSession, openSession, renameSession } from '@/lib/sessions';
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
 
@@ -30,6 +30,9 @@ export function Sidebar() {
   const open = useStore((s) => s.sidebarOpen);
   const boot = useStore((s) => s.boot);
   const [query, setQuery] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editValue, setEditValue] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   /* 按 cwd 分组，保持全局 mtime 倒序（服务端已排好） */
   const groups = useMemo(() => {
@@ -45,6 +48,15 @@ export function Sidebar() {
     }
     return [...map.entries()];
   }, [sessions, query]);
+
+  const commitRename = (s: SessionMeta) => {
+    if (editingId !== s.id) return;
+    setEditingId(null);
+    const next = editValue.trim();
+    const prevCustom = s.customTitle || '';
+    if (next === s.title && (next === prevCustom || !prevCustom)) return;
+    void renameSession(s.id, next);
+  };
 
   const body = (
     <>
@@ -96,32 +108,118 @@ export function Sidebar() {
               <span className="truncate" title={cwd}>{shortPath(cwd) || cwd}</span>
               <span className="text-muted-foreground/60">{list.length}</span>
             </div>
-            {list.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => void openSession(s)}
-                className={cn(
-                  'w-full text-left px-3 py-2 rounded-lg mb-0.5 transition-colors',
-                  chatId === 's:' + s.id
-                    ? 'bg-accent border border-primary/30'
-                    : 'hover:bg-accent/60 border border-transparent',
-                )}
-              >
-                <div className="flex items-center gap-1.5">
-                  {(s.activeStatus === 'running' || s.activeStatus === 'starting') && (
-                    <span
-                      className="run-dot shrink-0"
-                      title={s.activeStatus === 'starting' ? '启动中' : '生成中'}
+            {list.map((s) => {
+              const active = chatId === 's:' + s.id;
+              const isEditing = editingId === s.id;
+              const isConfirming = confirmDeleteId === s.id;
+
+              if (isEditing) {
+                return (
+                  <div
+                    key={s.id}
+                    className="px-2.5 py-1.5 rounded-lg mb-0.5 bg-accent border border-primary/40"
+                  >
+                    <input
+                      value={editValue}
+                      onChange={(e) => setEditValue(e.target.value)}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onBlur={() => commitRename(s)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitRename(s);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setEditingId(null);
+                        }
+                      }}
+                      placeholder="输入标题（留空恢复默认）"
+                      aria-label="编辑会话标题"
+                      autoFocus
+                      className="w-full rounded bg-background/80 border border-border px-2 py-1 text-xs outline-none focus:border-primary"
                     />
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={s.id}
+                  onMouseLeave={() => {
+                    if (isConfirming) setConfirmDeleteId(null);
+                  }}
+                  className={cn(
+                    'group relative flex items-center rounded-lg mb-0.5 transition-colors',
+                    active
+                      ? 'bg-accent border border-primary/30'
+                      : 'hover:bg-accent/60 border border-transparent',
                   )}
-                  <div className="text-xs truncate flex-1">{s.title}</div>
+                >
+                  <button
+                    type="button"
+                    onClick={() => void openSession(s)}
+                    className="flex-1 min-w-0 text-left pl-3 pr-1 py-2"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      {(s.activeStatus === 'running' || s.activeStatus === 'starting') && (
+                        <span
+                          className="run-dot shrink-0"
+                          title={s.activeStatus === 'starting' ? '启动中' : '生成中'}
+                        />
+                      )}
+                      <div className="text-xs truncate flex-1">{s.title}</div>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground mt-0.5">
+                      {timeAgo(s.mtime)} · {s.msgs} 条
+                    </div>
+                  </button>
+
+                  <div
+                    className={cn(
+                      'flex items-center gap-0.5 pr-1.5 shrink-0 transition-opacity',
+                      isConfirming
+                        ? 'opacity-100'
+                        : 'max-md:opacity-70 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      title="重命名会话"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConfirmDeleteId(null);
+                        setEditingId(s.id);
+                        setEditValue(s.title);
+                      }}
+                      className="rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background/70 transition-colors"
+                    >
+                      <Pencil size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      title={isConfirming ? '再次点击确认删除' : '删除会话'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isConfirming) {
+                          setConfirmDeleteId(null);
+                          void deleteSession(s.id);
+                        } else {
+                          setConfirmDeleteId(s.id);
+                        }
+                      }}
+                      className={cn(
+                        'rounded px-1 py-1 text-[11px] transition-colors',
+                        isConfirming
+                          ? 'bg-destructive text-destructive-foreground font-medium px-1.5'
+                          : 'text-muted-foreground hover:text-destructive hover:bg-background/70',
+                      )}
+                    >
+                      {isConfirming ? '删?' : <Trash2 size={12} />}
+                    </button>
+                  </div>
                 </div>
-                <div className="text-[11px] text-muted-foreground mt-0.5">
-                  {timeAgo(s.mtime)} · {s.msgs} 条
-                </div>
-              </button>
-            ))}
+              );
+            })}
           </div>
         ))}
       </div>

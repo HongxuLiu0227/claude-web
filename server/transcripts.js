@@ -3,11 +3,57 @@
  * 做历史列表（带 mtime 缓存）、单会话回放解析、以及 fs.watch 变更监听。 */
 const fs = require('fs');
 const path = require('path');
-const { PROJECTS_DIR } = require('./config');
+const { PROJECTS_DIR, DATA_DIR } = require('./config');
 const { broadcastSessionsChanged } = require('./channel');
 
 const scanCache = new Map(); // file -> { mtimeMs, size, ino, birthtimeMs, offset, baseMeta, meta }
 const SAFE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const TITLES_DIR = DATA_DIR || path.join(PROJECTS_DIR, '.claude-web');
+const TITLES_FILE = path.join(TITLES_DIR, 'titles.json');
+let titlesCache = { mtimeMs: -1, map: Object.create(null) };
+
+function loadCustomTitles() {
+  let st;
+  try { st = fs.statSync(TITLES_FILE); } catch {
+    titlesCache = { mtimeMs: -1, map: Object.create(null) };
+    return titlesCache.map;
+  }
+  if (st.mtimeMs === titlesCache.mtimeMs) return titlesCache.map;
+  const map = Object.create(null);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(TITLES_FILE, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (/^[A-Za-z0-9_-]+$/.test(k) && typeof v === 'string' && v.trim()) {
+          map[k] = v.trim();
+        }
+      }
+    }
+  } catch { /* 忽略损坏文件，回退空表 */ }
+  titlesCache = { mtimeMs: st.mtimeMs, map };
+  return map;
+}
+
+function saveCustomTitles(map) {
+  fs.mkdirSync(TITLES_DIR, { recursive: true });
+  const tmp = `${TITLES_FILE}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, TITLES_FILE);
+  try {
+    const st = fs.statSync(TITLES_FILE);
+    titlesCache = { mtimeMs: st.mtimeMs, map };
+  } catch {
+    titlesCache = { mtimeMs: Date.now(), map };
+  }
+}
+
+function calcContextTokens(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  return (Number(usage.input_tokens) || 0)
+    + (Number(usage.cache_creation_input_tokens) || 0)
+    + (Number(usage.cache_read_input_tokens) || 0)
+    + (Number(usage.output_tokens) || 0);
+}
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 
@@ -119,6 +165,7 @@ function parseTranscriptMeta(file, st) {
 function scanSessions() {
   const out = [];
   const seen = new Set();
+  const customTitles = loadCustomTitles();
   let dirs = [];
   try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch {
     scanCache.clear();
@@ -138,10 +185,12 @@ function scanSessions() {
       if (!st.size) continue;
       seen.add(file);
       const meta = parseTranscriptMeta(file, st);
+      const customTitle = customTitles[meta.sessionId] || null;
       out.push({
         id: meta.sessionId,
         cwd: meta.cwd || '',
-        title: meta.title || meta.firstUser || '(无标题)',
+        title: customTitle || meta.title || meta.firstUser || '(无标题)',
+        ...(customTitle ? { customTitle } : {}),
         mtime: st.mtimeMs,
         size: st.size,
         msgs: meta.msgs,
@@ -157,16 +206,20 @@ function scanSessions() {
   return out;
 }
 
-/** 把转录行规整成前端能直接渲染的条目 */
-function normalizeTranscript(raw) {
+/** 单次遍历转录内容：抽出前端渲染条目、工作目录、最新模型与最新一轮上下文 token 水位 */
+function parseTranscriptDetail(raw) {
   const items = [];
   const toolIndex = new Map();
   let lastAssistantId = null;
+  let cwd = '';
+  let model = null;
+  let contextTokens = 0;
 
   for (const line of raw.split(/\r?\n/)) {
     if (!line || line[0] !== '{') continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
+    if (!cwd && typeof o.cwd === 'string' && o.cwd) cwd = o.cwd;
     if (o.isSidechain) continue;
     const ts = o.timestamp || null;
 
@@ -213,6 +266,9 @@ function normalizeTranscript(raw) {
     if (o.type === 'assistant') {
       const msg = o.message;
       if (!msg || !Array.isArray(msg.content)) continue;
+      if (msg.model) model = msg.model;
+      const tok = calcContextTokens(msg.usage);
+      if (tok > 0) contextTokens = tok;
       let item = items[items.length - 1];
       const continues = lastAssistantId && msg.id === lastAssistantId && item && item.role === 'assistant';
       if (!continues) {
@@ -234,12 +290,21 @@ function normalizeTranscript(raw) {
     }
 
     if (o.type === 'system') {
-      if (o.subtype === 'compact_boundary') items.push({ role: 'system', text: '（上下文已压缩）' });
-      else if (o.subtype === 'error' && o.message) items.push({ role: 'system', text: String(o.message) });
+      if (o.subtype === 'compact_boundary') {
+        contextTokens = 0;
+        items.push({ role: 'system', text: '（上下文已压缩）' });
+      } else if (o.subtype === 'error' && o.message) {
+        items.push({ role: 'system', text: String(o.message) });
+      }
     }
   }
 
-  return items.filter((it) => it.role !== 'assistant' || it.blocks.length);
+  return {
+    cwd,
+    model,
+    contextTokens,
+    items: items.filter((it) => it.role !== 'assistant' || it.blocks.length),
+  };
 }
 
 function findTranscriptFile(sessionId) {
@@ -259,12 +324,47 @@ function readSession(sessionId) {
   if (!file) return null;
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return null; }
-  let cwd = '';
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line) continue;
-    try { const o = JSON.parse(line); if (o.cwd) { cwd = o.cwd; break; } } catch { /* ignore */ }
+  const detail = parseTranscriptDetail(raw);
+  return {
+    id: sessionId,
+    cwd: detail.cwd,
+    model: detail.model,
+    contextTokens: detail.contextTokens,
+    items: detail.items,
+  };
+}
+
+/** 自定义重命名会话（空字符串表示清除自定义标题，恢复自动标题） */
+function renameSession(sessionId, rawTitle) {
+  if (!findTranscriptFile(sessionId)) return null;
+  const clean = String(rawTitle ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const current = loadCustomTitles();
+  const next = Object.assign(Object.create(null), current);
+  if (clean) next[sessionId] = clean;
+  else delete next[sessionId];
+  saveCustomTitles(next);
+  broadcastSessionsChanged();
+  return { id: sessionId, customTitle: clean || null };
+}
+
+/** 删除磁盘上的会话转录文件及自定义标题（调用方需先终止关联的活跃子进程） */
+function deleteSessionFile(sessionId) {
+  const file = findTranscriptFile(sessionId);
+  if (!file) return false;
+  try {
+    fs.unlinkSync(file);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') return false;
   }
-  return { id: sessionId, cwd, items: normalizeTranscript(raw) };
+  scanCache.delete(file);
+  const current = loadCustomTitles();
+  if (current[sessionId]) {
+    const next = Object.assign(Object.create(null), current);
+    delete next[sessionId];
+    try { saveCustomTitles(next); } catch { /* ignore */ }
+  }
+  broadcastSessionsChanged();
+  return true;
 }
 
 /* fs.watch：终端里的 claude（或别的标签页）改动转录文件时感知并广播。
@@ -298,4 +398,4 @@ function watchTranscripts() {
   }
 }
 
-module.exports = { scanSessions, readSession, watchTranscripts };
+module.exports = { scanSessions, readSession, renameSession, deleteSessionFile, watchTranscripts };

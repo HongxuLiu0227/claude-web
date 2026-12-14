@@ -26,6 +26,20 @@ const MODE_LABEL: Record<string, string> = {
 /* 常量放组件外：zustand selector 必须返回稳定引用，否则每次渲染产生新数组会死循环 */
 const DEFAULT_PERMS = ['bypassPermissions', 'acceptEdits', 'default', 'plan'];
 
+function resolveContextWindow(modelId: string, specifiedModel: string, tokens: number, reported: number): number {
+  if (reported > 0 && reported >= tokens) return reported;
+  const tag = `${modelId} ${specifiedModel}`.toLowerCase();
+  if (tag.includes('[1m]') || /\b1m\b/.test(tag) || tokens > 200_000) return 1_000_000;
+  return 200_000;
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (n >= 10_000) return (n / 1_000).toFixed(1).replace(/\.0$/, '') + 'k';
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
+  return String(n);
+}
+
 export function TopBar() {
   const cwd = useStore((s) => s.cwd);
   const sessionId = useStore((s) => s.sessionId);
@@ -34,6 +48,8 @@ export function TopBar() {
   const status = useStore((s) => s.status);
   const procAlive = useStore((s) => s.procAlive);
   const cost = useStore((s) => s.cost);
+  const contextTokens = useStore((s) => s.contextTokens);
+  const contextWindow = useStore((s) => s.contextWindow);
   const mode = useStore((s) => s.mode);
   const theme = useStore((s) => s.theme);
   const permModes = useStore((s) => s.boot?.permissionModes ?? DEFAULT_PERMS);
@@ -46,6 +62,8 @@ export function TopBar() {
   };
 
   const busy = status === 'running' || status === 'starting';
+  const ctxLimit = resolveContextWindow(modelId, specifiedModel, contextTokens, contextWindow);
+  const ctxPct = contextTokens > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / ctxLimit) * 100))) : 0;
 
   const metaBits = [
     sessionId ? `会话 ${sessionId.slice(0, 8)}` : '',
@@ -81,6 +99,21 @@ export function TopBar() {
         <span className="text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
           ${(cost || 0).toFixed(4)}
         </span>
+        {contextTokens > 0 && (
+          <span
+            title={`当前上下文约 ${contextTokens.toLocaleString()} / ${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 ? ' · 接近上限，建议发 /compact 压缩' : ''}`}
+            className={cn(
+              'text-xs px-2 py-1 rounded-full border font-mono transition-colors',
+              ctxPct >= 85
+                ? 'border-destructive/45 text-destructive bg-destructive/10'
+                : ctxPct >= 65
+                  ? 'border-amber/40 text-amber bg-amber/5'
+                  : 'border-border text-muted-foreground',
+            )}
+          >
+            {formatCompactTokens(contextTokens)} · {ctxPct}%
+          </span>
+        )}
 
         <Select
           value={mode}

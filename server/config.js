@@ -23,6 +23,7 @@ const ROOT = path.join(__dirname, '..');
 const WEB_DIST = path.join(ROOT, 'web', 'dist');
 const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const PROJECTS_DIR = path.join(CLAUDE_HOME, 'projects');
+const DATA_DIR = path.join(os.homedir(), '.claude-web');
 
 const PORT = Number(argv.port || process.env.PORT || 7788);
 /** 监听地址：默认仅本机。--host 0.0.0.0 暴露到局域网（公网访问请用 --tunnel） */
@@ -54,7 +55,7 @@ if (!['none', 'loopback', 'cloudflare'].includes(TRUST_PROXY)) {
 }
 
 module.exports = {
-  argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
+  argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR, DATA_DIR,
   PORT, HOST, IDLE_TIMEOUT_MIN, PERMISSION_MODES, TOKEN, PASSWORD,
   REMOTE_CAP, ALLOW_REMOTE_BYPASS, TRUST_PROXY,
 };

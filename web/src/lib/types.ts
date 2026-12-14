@@ -16,6 +16,7 @@ export interface SessionMeta {
   id: string;
   cwd: string;
   title: string;
+  customTitle?: string;
   mtime: number;
   size: number;
   msgs: number;

@@ -181,6 +181,28 @@ server.on('upgrade', (req, socket, head) => {
   await waitFor(() => evaluate("document.querySelector('button[title=\"发送\"]').disabled"), '移除唯一图片且无文字时禁用发送');
   assert.equal(uncaught.length, 0);
   console.log('✅ 输入框图片预览/移除、纯图可发送状态、气泡图片与大图弹层均正常');
+
+  // 顶栏上下文水位胶囊（200k / [1m] 自适应 + 高水位红色告警）与侧边栏内联重命名/两步删除交互。
+  await evaluate(`window.__cw.useStore.setState({
+    modelId: 'claude-sonnet-4-5', contextTokens: 50000, contextWindow: 0,
+    sessionsLoaded: true,
+    sessions: [{ id: 's-ui-1', cwd: ${JSON.stringify(ROOT)}, title: '测试会话一', mtime: Date.now(), size: 120, msgs: 3, model: 'claude-sonnet' }],
+  }); true`);
+  await waitFor(() => evaluate("document.querySelector('header').innerText.includes('50k · 25%')"), '200k 模型上下文水位');
+  await evaluate("window.__cw.useStore.setState({ modelId: 'k3[1m]', contextTokens: 250000 }); true");
+  await waitFor(() => evaluate("document.querySelector('header').innerText.includes('250k · 25%')"), '[1m] 模型自适应 1M 窗口');
+  await evaluate("window.__cw.useStore.setState({ modelId: 'claude-sonnet-4-5', contextTokens: 180000 }); true");
+  await waitFor(() => evaluate("[...document.querySelectorAll('header span')].some(s => s.textContent.includes('180k · 90%') && s.className.includes('text-destructive'))"), '高水位红色预警');
+
+  // 侧边栏重命名框与两步确认删除按钮
+  await evaluate("document.querySelector('aside button[title=\"重命名会话\"]').click(); true");
+  await waitFor(() => evaluate("!!document.querySelector('aside input[aria-label=\"编辑会话标题\"]')"), '打开内联重命名输入框');
+  await evaluate("document.querySelector('aside input[aria-label=\"编辑会话标题\"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
+  await waitFor(() => evaluate("!document.querySelector('aside input[aria-label=\"编辑会话标题\"]')"), 'Esc 取消重命名');
+  await evaluate("document.querySelector('aside button[title=\"删除会话\"]').click(); true");
+  await waitFor(() => evaluate("!!document.querySelector('aside button[title=\"再次点击确认删除\"]')"), '首次点击进入两步删除确认态');
+  assert.equal(uncaught.length, 0);
+  console.log('✅ 顶栏上下文水位（200k/[1m]/高水位预警）与侧边栏重命名/两步删除交互均正常');
   await cdp('Browser.close').catch(() => {});
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
   if (ws) ws.terminate();

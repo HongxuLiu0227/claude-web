@@ -861,6 +861,77 @@ async function main() {
         && userBlocks[0].mediaType === 'image/png' && userBlocks[0].data === png1x1,
         JSON.stringify(userBlocks.map((b) => b.type + ':' + b.mediaType)));
     }
+
+    /* ================= 会话重命名 / 删除（含杀活进程） & 上下文 Token 水位 ================= */
+    {
+      const sid = 'sess-mgmt-' + Date.now();
+      const projDir = path.join(FAKE_CLAUDE_HOME, 'projects', 'p-mgmt');
+      fs.mkdirSync(projDir, { recursive: true });
+      const file = path.join(projDir, `${sid}.jsonl`);
+      fs.writeFileSync(file, [
+        JSON.stringify({ type: 'user', sessionId: sid, cwd: ROOT, message: { role: 'user', content: '初始自动标题' } }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { id: 'a1', model: 'claude-sonnet', content: [{ type: 'text', text: 'r1' }], usage: { input_tokens: 10000, output_tokens: 200 } },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          message: {
+            id: 'a2',
+            model: 'claude-sonnet',
+            content: [{ type: 'text', text: 'r2' }],
+            usage: { input_tokens: 500, cache_creation_input_tokens: 4500, cache_read_input_tokens: 40000, output_tokens: 1000 },
+          },
+        }),
+      ].join('\n') + '\n');
+
+      // 上下文水位取最新一轮 assistant 的含缓存总和（500+4500+40000+1000=46000），不与上一轮累加
+      const det = JSON.parse((await get('/api/session?id=' + sid)).body);
+      check('历史回放计算最新一轮含缓存上下文 Token', det.contextTokens === 46000, `contextTokens=${det.contextTokens}`);
+
+      // 非法 ID 防路径穿越
+      const badId = await fetch(`${BASE}/api/session/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ id: '../evil', title: 'x' }),
+      });
+      check('重命名非法会话 ID 被拒（400）', badId.status === 400, `HTTP ${badId.status}`);
+
+      // 自定义重命名 & 清空恢复默认标题
+      const ren1 = await fetch(`${BASE}/api/session/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ id: sid, title: '  我的自定义标题  ' }),
+      });
+      const afterRen1 = JSON.parse((await get('/api/sessions')).body).sessions.find((x) => x.id === sid);
+      check('自定义重命名覆盖列表标题', ren1.status === 200 && afterRen1?.title === '我的自定义标题' && afterRen1?.customTitle === '我的自定义标题');
+
+      await fetch(`${BASE}/api/session/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ id: sid, title: '   ' }),
+      });
+      const afterClear = JSON.parse((await get('/api/sessions')).body).sessions.find((x) => x.id === sid);
+      check('清空自定义标题后恢复原自动标题', afterClear?.title === '初始自动标题' && !afterClear?.customTitle);
+
+      // 给该会话挂一个活跃子进程，再执行删除：必须先杀进程再删文件
+      const chatKey = 's:' + sid;
+      const sDel = openChatStream(chatKey);
+      await postChat(chatKey, 'DEL-ALIVE', { sessionId: sid, permissionMode: 'bypassPermissions' });
+      await waitFor(() => sDel.results >= 1, 15000, '删除前启动常驻子进程');
+      const livePid = sDel.inits[0].pid;
+      check('删除前会话关联子进程存活', pidAlive(livePid), `pid=${livePid}`);
+
+      const delRes = await fetch(`${BASE}/api/session/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ id: sid }),
+      });
+      const afterDel = JSON.parse((await get('/api/sessions')).body).sessions.find((x) => x.id === sid);
+      check('删除会话同时终止关联子进程并移除转录文件',
+        delRes.status === 200 && !pidAlive(livePid) && !fs.existsSync(file) && !afterDel);
+      sDel.close();
+    }
   } finally {
     srv.kill();
     await waitFor(() => !pidAlive(srv.pid), 8000, '测试服务清理');

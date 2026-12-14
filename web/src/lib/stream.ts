@@ -20,6 +20,7 @@ interface TurnMeta {
   msgStartIndex: number;
   map: Map<number, Block>; // content_block index → block
   thinkingTokens: number;
+  baseInputTokens: number; // 本条 message_start 的输入（含缓存）token 数
 }
 
 let turn: TurnMeta | null = null;
@@ -85,6 +86,15 @@ function schedulePush(t: TurnMeta) {
     : (setTimeout(run, 16) as unknown as number);
 }
 
+function calcUsageTokens(u: unknown): number {
+  if (!u || typeof u !== 'object') return 0;
+  const o = u as Record<string, unknown>;
+  return (Number(o.input_tokens) || 0)
+    + (Number(o.cache_creation_input_tokens) || 0)
+    + (Number(o.cache_read_input_tokens) || 0)
+    + (Number(o.output_tokens) || 0);
+}
+
 function ensureTurn(): TurnMeta {
   if (turn) return turn;
   const msg: Msg = { key: nextKey(), role: 'assistant', blocks: [] };
@@ -101,6 +111,7 @@ function ensureTurn(): TurnMeta {
     msgStartIndex: 0,
     map: new Map(),
     thinkingTokens: 0,
+    baseInputTokens: 0,
   };
   return turn;
 }
@@ -161,8 +172,10 @@ function findOrCreateBlock(t: TurnMeta, type: 'text' | 'thinking', text: string)
   return b;
 }
 
-function absorbAssistant(msg: { id?: string; content?: unknown[] }) {
+function absorbAssistant(msg: { id?: string; content?: unknown[]; usage?: unknown }) {
   const t = ensureTurn();
+  const tok = calcUsageTokens(msg.usage);
+  if (tok > 0) setState({ contextTokens: tok });
   if (t.msgId !== msg.id) {
     t.msgId = msg.id || null;
     t.msgStartIndex = t.blocks.length;
@@ -242,9 +255,26 @@ function contentToText(c: unknown): string {
 function handleStreamEvent(e: Record<string, unknown>) {
   const t = ensureTurn();
   if (e.type === 'message_start') {
-    t.msgId = ((e.message as Record<string, unknown>)?.id as string) || null;
+    const msg = (e.message as Record<string, unknown>) || {};
+    t.msgId = (msg.id as string) || null;
     t.msgStartIndex = t.blocks.length;
     t.map = new Map();
+    const usage = msg.usage as Record<string, unknown> | undefined;
+    const tok = calcUsageTokens(usage);
+    if (tok > 0) {
+      t.baseInputTokens = tok - (Number(usage?.output_tokens) || 0);
+      setState({ contextTokens: tok });
+    }
+    return;
+  }
+  if (e.type === 'message_delta') {
+    const usage = e.usage as Record<string, unknown> | undefined;
+    if (usage) {
+      const full = calcUsageTokens(usage);
+      const outOnly = Number(usage.output_tokens) || 0;
+      const next = t.baseInputTokens > 0 && full === outOnly ? t.baseInputTokens + outOnly : full;
+      if (next > 0) setState({ contextTokens: next });
+    }
     return;
   }
   if (e.type === 'content_block_start') {
@@ -292,6 +322,11 @@ function finishTurn(res: Record<string, unknown> | null) {
   if (res) {
     if (typeof res.total_cost_usd === 'number') setState({ cost: res.total_cost_usd });
     if (typeof res.session_id === 'string') setState({ sessionId: res.session_id });
+    if (res.modelUsage && typeof res.modelUsage === 'object') {
+      const entries = Object.values(res.modelUsage as Record<string, Record<string, unknown>>);
+      const cw = Number(entries[0]?.contextWindow) || 0;
+      if (cw > 0) setState({ contextWindow: cw });
+    }
     if (res.is_error) appendNotice('出错了：' + String(res.result || ''), true);
   }
   persist();
@@ -311,6 +346,9 @@ function handleEvent(d: Record<string, unknown>) {
         turn.thinkingTokens = (d as { tokens: number }).tokens;
         setState({ runningInfo: { ...(getState().runningInfo || { startedAt: Date.now() }), thinkingTokens: turn.thinkingTokens } });
       }
+    } else if (d.subtype === 'compact_boundary') {
+      setState({ contextTokens: 0 });
+      appendNotice('（上下文已压缩）');
     } else if (d.subtype === 'error') {
       appendNotice(String(d.message || '系统错误'), true);
     }

@@ -32,6 +32,8 @@ interface Store {
   status: Status;
   procAlive: boolean; // 当前会话在服务端是否有存活的 claude 子进程
   cost: number;
+  contextTokens: number; // 最新一轮 assistant 占用的上下文 token 数
+  contextWindow: number; // CLI 报告的上下文窗口上限（0 表示按模型名自动推断）
   modelId: string; // 服务端实际返回的模型
   mode: string; // 权限模式（用户的选择）
   modeUserSet: boolean; // 用户显式选过：state 广播不得覆盖（服务端广播的是进程实际配置）
@@ -68,6 +70,8 @@ export const useStore = create<Store>(() => {
     status: 'idle',
     procAlive: false,
     cost: 0,
+    contextTokens: 0,
+    contextWindow: 0,
     modelId: '',
     mode: settings.defPerm || 'bypassPermissions',
     modeUserSet: false,
