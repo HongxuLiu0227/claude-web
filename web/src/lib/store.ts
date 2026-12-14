@@ -30,6 +30,7 @@ interface Store {
   cwd: string;
   sessionId: string | null;
   status: Status;
+  procAlive: boolean; // 当前会话在服务端是否有存活的 claude 子进程
   cost: number;
   modelId: string; // 服务端实际返回的模型
   mode: string; // 权限模式（用户的选择）
@@ -63,6 +64,7 @@ export const useStore = create<Store>(() => {
     cwd: '',
     sessionId: null,
     status: 'idle',
+    procAlive: false,
     cost: 0,
     modelId: '',
     mode: settings.defPerm || 'bypassPermissions',

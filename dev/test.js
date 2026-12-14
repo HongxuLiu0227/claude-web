@@ -88,6 +88,7 @@ function openChatStream(chatId, base = BASE) {
     notices: [],
     states: [],
     perms: [],        // state 帧里的 permissionMode（首帧与后续一致性的断言依据）
+    procAlives: [],
     errors: [],
     text: '',
     close: null,
@@ -99,7 +100,7 @@ function openChatStream(chatId, base = BASE) {
   ws.onmessage = (ev) => {
     let m;
     try { m = JSON.parse(String(ev.data)); } catch { return; }
-    if (m.k === 'state') { seen.states.push(m.status); seen.perms.push(m.permissionMode); }
+    if (m.k === 'state') { seen.states.push(m.status); seen.perms.push(m.permissionMode); seen.procAlives.push(m.procAlive); }
     else if (m.k === 'error') seen.errors.push(m.text);
     else if (m.k === 'exit') seen.exits.push(m);
     else if (m.k === 'notice') seen.notices.push(m.text);
@@ -675,6 +676,31 @@ async function main() {
       await postChat(c6, 'S63', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' });
       await waitFor(() => s.results >= 2, 15000, 'S6 清理后重发完成');
       check('S6 清理完成后下一次发送正常完成', s.results === 2, `results=${s.results}`);
+      s.close();
+    }
+
+    /* ================= 场景 6b：手动 /api/close 释放进程 → procAlive=false 且同连接下次发送自动 --resume ================= */
+    {
+      const c6b = 'close-' + Date.now();
+      const s = openChatStream(c6b);
+      await postChat(c6b, 'CL1', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.results >= 1, 15000, 'S6b 第一轮');
+      const pid1 = s.inits[0].pid;
+      check('S6b 启动后 state 报告 procAlive=true', s.procAlives[s.procAlives.length - 1] === true && pidAlive(pid1));
+
+      await fetch(`${BASE}/api/close`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ chatId: c6b }),
+      });
+      await waitFor(() => !pidAlive(pid1), 5000, 'S6b 子进程退出');
+      await waitFor(() => s.procAlives[s.procAlives.length - 1] === false, 5000, 'S6b procAlive=false');
+      check('S6b /api/close 终止进程并广播 procAlive=false', !pidAlive(pid1) && s.procAlives[s.procAlives.length - 1] === false);
+
+      await postChat(c6b, 'CL2', { permissionMode: 'bypassPermissions' });
+      await waitFor(() => s.results >= 2, 15000, 'S6b 释放后重发完成');
+      const i2 = s.inits[s.inits.length - 1];
+      check('S6b 释放后同 WS 连接可自动 --resume 恢复', s.inits.length === 2 && i2.pid !== pid1 && argvHas(i2.argv, '--resume', s.inits[0].session_id));
       s.close();
     }
 

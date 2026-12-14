@@ -149,6 +149,7 @@ function broadcastState(chat) {
     sessionId: chat.sessionId,
     cwd: chat.cwd,
     cost: chat.cost,
+    procAlive: !!(chat.proc && !chat.proc._retired),
     // 只有活进程才有实际运行权限；空会话不能用服务端占位值覆盖浏览器的默认选择。
     permissionMode: chat.proc && chat.spawnedConfig ? chat.spawnedConfig.permissionMode : null,
     model: chat.modelInfo ? chat.modelInfo.id : chat.model,

@@ -1,8 +1,8 @@
 /* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
-import { LogOut, Menu, Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
-import { closeChatSSE } from '@/lib/stream';
+import { closeChatSSE, closeProcess } from '@/lib/stream';
 import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import {
@@ -32,6 +32,7 @@ export function TopBar() {
   const modelId = useStore((s) => s.modelId);
   const specifiedModel = useStore((s) => s.settings.model);
   const status = useStore((s) => s.status);
+  const procAlive = useStore((s) => s.procAlive);
   const cost = useStore((s) => s.cost);
   const mode = useStore((s) => s.mode);
   const theme = useStore((s) => s.theme);
@@ -101,6 +102,17 @@ export function TopBar() {
             ))}
           </SelectContent>
         </Select>
+
+        {procAlive && (
+          <button
+            type="button"
+            className="text-muted-foreground hover:text-amber transition-colors"
+            onClick={() => void closeProcess()}
+            title="释放后台 claude 进程（保留对话记录，下次发消息自动恢复）"
+          >
+            <Power size={16} />
+          </button>
+        )}
 
         <button
           type="button"

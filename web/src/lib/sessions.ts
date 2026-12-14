@@ -73,6 +73,7 @@ export async function openSession(s: { id: string; cwd?: string }) {
       cwd: data.cwd || s.cwd || '',
       cost: 0,
       status: 'idle',
+      procAlive: false,
       runningInfo: null,
       modeUserSet: false, // 切换会话：跟随该会话进程的实际配置（下次 state 广播同步）
       messages: assignKeys(items),
@@ -136,6 +137,7 @@ export function startNewChat(cwdRaw: string) {
     sessionId: null,
     cost: 0,
     status: 'idle',
+    procAlive: false,
     runningInfo: null,
     mode: getState().settings.defPerm || 'bypassPermissions',
     modeUserSet: false, // 新对话先用本地默认值；进程启动后再同步实际配置

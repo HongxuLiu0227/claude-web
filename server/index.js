@@ -26,7 +26,7 @@ const {
   CLAUDE_BIN, probeVersion, chats, getChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
-const { globalClients, attach } = require('./channel');
+const { globalClients, attach, broadcastSessionsChanged } = require('./channel');
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const {
@@ -270,12 +270,19 @@ app.post('/api/stop', (req, res) => {
   res.json({ ok: true });
 });
 
-/* --- 关闭会话（取消待执行重启与定时器，终止进程） --- */
+/* --- 关闭会话（取消待执行重启与定时器，终止进程；若有在线客户端则保留连接以便下次 --resume） --- */
 app.post('/api/close', (req, res) => {
   const chat = chats.get((req.body || {}).chatId);
   if (chat) {
+    const hadSession = !!(chat.sessionId || chat.id.startsWith('s:'));
     terminateChat(chat);
-    chats.delete(chat.id);
+    chat.restarting = false;
+    chat.ready = false;
+    chat.spawnedConfig = null;
+    chat.status = 'idle';
+    broadcastState(chat);
+    if (!chat.clients.size) chats.delete(chat.id);
+    if (hadSession) broadcastSessionsChanged();
   }
   res.json({ ok: true });
 });

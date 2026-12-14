@@ -358,6 +358,7 @@ export function connectChatSSE(): Promise<void> {
         case 'state':
           setState({
             status: (msg.status as 'idle') || 'idle',
+            procAlive: typeof msg.procAlive === 'boolean' ? msg.procAlive : getState().procAlive,
             cost: typeof msg.cost === 'number' ? msg.cost : getState().cost,
             sessionId: (msg.sessionId as string) ?? getState().sessionId,
             // null 表示尚无运行进程，保留本地默认值；用户显式选择过的模式也不覆盖，
@@ -486,4 +487,21 @@ export async function stop() {
       body: JSON.stringify({ chatId: getState().chatId }),
     });
   } catch { /* 服务端会自行兜底强杀 */ }
+}
+
+export async function closeProcess() {
+  const chatId = getState().chatId;
+  if (!chatId) return;
+  try {
+    await api('/api/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId }),
+    });
+    if (turn) finishTurn(null);
+    setState({ procAlive: false, status: 'idle', runningInfo: null });
+    setHint('已释放后台 claude 进程（保留对话记录，下次发消息自动恢复）');
+  } catch (e) {
+    setHint('释放进程失败：' + (e as Error).message, true);
+  }
 }
