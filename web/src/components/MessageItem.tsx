@@ -8,17 +8,23 @@ import { ToolCard } from './ToolCard';
 import { RunningIndicator } from './RunningIndicator';
 import { cn } from '@/lib/utils';
 
-function BlockView({ block, index, live }: { block: NonNullable<Msg['blocks']>[number]; index: number; live: boolean }) {
-  if (block.type === 'thinking') return <ThinkingBlock key={index} text={block.text} />;
-  if (block.type === 'tool_use') return <ToolCard key={index} block={block} pending={live} />;
+const BlockView = memo(function BlockView({
+  block,
+  live,
+}: {
+  block: NonNullable<Msg['blocks']>[number];
+  live: boolean;
+}) {
+  if (block.type === 'thinking') return <ThinkingBlock text={block.text} />;
+  if (block.type === 'tool_use') return <ToolCard block={block} pending={live} />;
   /* 流式中的 text 块（done 显式为 false）渲染纯文本（便宜），之后 markdown 重渲染。
    * 历史会话的块没有 done 字段（undefined），视为已完成，直接 markdown——
    * 不能用 !done 判断，否则历史会被误判为流式而显示源码。 */
   if (block.done === false) {
-    return <div key={index} className="whitespace-pre-wrap text-[14.5px] leading-[1.75]">{block.text}</div>;
+    return <div className="whitespace-pre-wrap text-[14.5px] leading-[1.75]">{block.text}</div>;
   }
-  return <Markdown key={index} text={block.text} />;
-}
+  return <Markdown text={block.text} />;
+});
 
 export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; live: boolean }) {
   if (msg.role === 'system') {
@@ -52,7 +58,9 @@ export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; 
   return (
     <div className="mx-auto max-w-[900px] px-6 py-2">
       {live && <RunningIndicator />}
-      {(msg.blocks || []).map((b, i) => <BlockView key={i} block={b} index={i} live={live} />)}
+      {(msg.blocks || []).map((b, i) => (
+        <BlockView key={i} block={b} live={live && !!b && b.type === 'tool_use'} />
+      ))}
     </div>
   );
 });

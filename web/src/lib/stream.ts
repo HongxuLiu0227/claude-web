@@ -10,10 +10,12 @@ import { getState, nextKey, setState, useStore } from './store';
 import type { Block, Msg } from './types';
 import { persist, scheduleRefreshSessions, setHint } from './sessions';
 
-/* 当前流式回合的元数据（高频变化，不进 store；渲染数据每步 push 一次快照） */
+/* 当前流式回合的元数据（高频变化，不进 store；渲染数据按帧合批快照，仅脏块换新引用） */
 interface TurnMeta {
   msgKey: number; // messages 里对应 assistant 条目的 key
-  blocks: Block[]; // 可变工作数组
+  blocks: Block[]; // 内部可变工作数组（t.map / toolBlocks 指向这里）
+  snapshots: Block[]; // 推给 React 的不可变块快照（未变更块保持引用稳定，供 memo 跳过重渲染）
+  dirty: Set<number>; // 自上次 flush 以来发生变更的 block 下标
   msgId: string | null;
   msgStartIndex: number;
   map: Map<number, Block>; // content_block index → block
@@ -21,12 +23,21 @@ interface TurnMeta {
 }
 
 let turn: TurnMeta | null = null;
+let pushRaf: number | null = null;
 /* tool_use id → block，跨回合全局有效（对应旧 state.toolBlocks） */
 type ToolBlock = Extract<Block, { type: 'tool_use' }>;
 const toolBlocks = new Map<string, ToolBlock>();
 
 let es: WebSocket | null = null;
 let esChatId = '';
+
+function cancelScheduledPush() {
+  if (pushRaf !== null) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pushRaf);
+    else clearTimeout(pushRaf);
+    pushRaf = null;
+  }
+}
 
 export function closeChatSSE(keepTurn = false) {
   if (es) {
@@ -37,17 +48,41 @@ export function closeChatSSE(keepTurn = false) {
   /* 同一 chat 的断线重连要保留回合状态：否则重连后的 content_block_delta
    * 会新建一个 turn，把同一回复拆成两个气泡。切换会话时才真正清空。 */
   if (!keepTurn) {
+    cancelScheduledPush();
     turn = null;
     toolBlocks.clear();
   }
 }
 
-/* ---- 渲染推送：把 turn 工作数组快照进 store ---- */
-function push(t: TurnMeta) {
+function markDirty(t: TurnMeta, b: Block) {
+  const idx = t.blocks.indexOf(b);
+  if (idx >= 0) t.dirty.add(idx);
+}
+
+/* ---- 渲染推送：只对脏块生成新对象引用，未变更块保持原引用 ---- */
+function flushPush(t: TurnMeta) {
+  cancelScheduledPush();
+  if (!t.dirty.size && t.snapshots.length === t.blocks.length) return;
+  for (const idx of t.dirty) {
+    if (idx < t.blocks.length) t.snapshots[idx] = { ...t.blocks[idx] };
+  }
+  t.dirty.clear();
   setState({
     messages: getState().messages.map((m) =>
-      m.key === t.msgKey ? { ...m, blocks: [...t.blocks] } : m),
+      m.key === t.msgKey ? { ...m, blocks: [...t.snapshots] } : m),
   });
+}
+
+/* 高频 delta 走 rAF 合批（每帧最多推送一次），避免逐字符触发整条消息重渲染 */
+function schedulePush(t: TurnMeta) {
+  if (pushRaf !== null) return;
+  const run = () => {
+    pushRaf = null;
+    if (turn === t) flushPush(t);
+  };
+  pushRaf = typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame(run)
+    : (setTimeout(run, 16) as unknown as number);
 }
 
 function ensureTurn(): TurnMeta {
@@ -60,6 +95,8 @@ function ensureTurn(): TurnMeta {
   turn = {
     msgKey: msg.key,
     blocks: [],
+    snapshots: [],
+    dirty: new Set(),
     msgId: null,
     msgStartIndex: 0,
     map: new Map(),
@@ -86,15 +123,22 @@ function newBlock(t: TurnMeta, index: number, type: string, seed?: Record<string
   }
   t.blocks.push(b);
   t.map.set(index, b);
-  push(t);
+  markDirty(t, b);
+  flushPush(t);
   return b;
 }
 
-function finalizeBlock(b: Block) {
-  if (b.type === 'text') b.done = true;
-  else if (b.type === 'tool_use') {
+function finalizeBlock(t: TurnMeta, b: Block) {
+  if (b.type === 'text') {
+    if (b.done !== true) {
+      b.done = true;
+      markDirty(t, b);
+    }
+  } else if (b.type === 'tool_use') {
     if (b.json) {
       try { b.input = JSON.parse(b.json); } catch { b.input = b.json; }
+      b.json = '';
+      markDirty(t, b);
     }
   }
 }
@@ -128,12 +172,20 @@ function absorbAssistant(msg: { id?: string; content?: unknown[] }) {
     if (!c || typeof c !== 'object') continue;
     const cb = c as Record<string, unknown>;
     if (cb.type === 'text') {
-      const b = findOrCreateBlock(t, 'text', (cb.text as string) || '');
-      (b as { text: string; done?: boolean }).text = (cb.text as string) || '';
-      (b as { done?: boolean }).done = true;
+      const nextText = (cb.text as string) || '';
+      const b = findOrCreateBlock(t, 'text', nextText) as Extract<Block, { type: 'text' }>;
+      if (b.text !== nextText || b.done !== true) {
+        b.text = nextText;
+        b.done = true;
+        markDirty(t, b);
+      }
     } else if (cb.type === 'thinking') {
-      const b = findOrCreateBlock(t, 'thinking', (cb.thinking as string) || '');
-      (b as { text: string }).text = (cb.thinking as string) || '';
+      const nextText = (cb.thinking as string) || '';
+      const b = findOrCreateBlock(t, 'thinking', nextText) as Extract<Block, { type: 'thinking' }>;
+      if (b.text !== nextText) {
+        b.text = nextText;
+        markDirty(t, b);
+      }
     } else if (cb.type === 'tool_use') {
       let b = t.blocks.find(
         (x) => x.type === 'tool_use' && x.id === cb.id,
@@ -144,10 +196,12 @@ function absorbAssistant(msg: { id?: string; content?: unknown[] }) {
       b.name = (cb.name as string) || '';
       b.id = (cb.id as string) || b.id;
       b.input = cb.input;
+      b.json = '';
       if (b.id) toolBlocks.set(b.id, b);
+      markDirty(t, b);
     }
   }
-  push(t);
+  flushPush(t);
 }
 
 function absorbToolResult(msg: { content?: unknown[] }) {
@@ -161,9 +215,10 @@ function absorbToolResult(msg: { content?: unknown[] }) {
     if (!b) continue;
     b.result = contentToText(cb.content);
     b.isError = !!cb.is_error;
+    if (turn) markDirty(turn, b);
     changed = true;
   }
-  if (changed && turn) push(turn);
+  if (changed && turn) flushPush(turn);
 }
 
 function contentToText(c: unknown): string {
@@ -203,18 +258,21 @@ function handleStreamEvent(e: Record<string, unknown>) {
     const d = (e.delta as Record<string, unknown>) || {};
     if (d.type === 'text_delta' && b.type === 'text') {
       b.text += (d.text as string) || '';
+      markDirty(t, b);
     } else if (d.type === 'thinking_delta' && b.type === 'thinking') {
       b.text += (d.thinking as string) || '';
+      markDirty(t, b);
     } else if (d.type === 'input_json_delta' && b.type === 'tool_use') {
       b.json = (b.json || '') + ((d.partial_json as string) || '');
+      markDirty(t, b);
     }
-    push(t);
+    schedulePush(t);
     return;
   }
   if (e.type === 'content_block_stop') {
     const b = t.map.get(e.index as number);
-    if (b) finalizeBlock(b);
-    push(t);
+    if (b) finalizeBlock(t, b);
+    flushPush(t);
   }
 }
 
@@ -224,9 +282,11 @@ function appendNotice(text: string, isError = false) {
 
 function finishTurn(res: Record<string, unknown> | null) {
   if (turn) {
-    for (const b of turn.blocks) finalizeBlock(b);
-    push(turn);
+    for (const b of turn.blocks) finalizeBlock(turn, b);
+    flushPush(turn);
     turn = null;
+  } else {
+    cancelScheduledPush();
   }
   setState({ runningInfo: null, status: 'idle' });
   if (res) {
