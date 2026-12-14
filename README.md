@@ -41,18 +41,18 @@ npm run doctor                         # 环境自检：claude 路径 / 版本 /
 
 ### 远程访问（公网）
 
-`--tunnel` 会在启动时拉起 [Cloudflare 快速隧道](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/)（需先 `brew install cloudflared` 或对应平台安装），日志里会打印一个带 token 的公网地址：
+`--tunnel` 会在启动时拉起 [Cloudflare 快速隧道](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/)（需先 `brew install cloudflared` 或对应平台安装），日志里会打印公网地址：
 
 ```
 [claude-web] 🌐 公网地址 → https://xxx-yyy.trycloudflare.com
-[claude-web] 🔑 带令牌直达链接 → https://xxx-yyy.trycloudflare.com/?token=...
+[claude-web] ⚠️  公网地址不带令牌；打开后需输入登录密码（见上方 token/你设置的 --password），请勿转发
 ```
 
-在任何设备的浏览器打开这个链接，就能用上本机的 Claude Code——聊天、流式输出、工具卡片全部可用（实时通道走 WebSocket，隧道/代理兼容性好）。注意：
+在任何设备的浏览器打开这个链接并输入密码登录，就能用上本机的 Claude Code——聊天、流式输出、工具卡片全部可用（实时通道走 WebSocket，隧道/代理兼容性好）。注意：
 
 - **地址每次启动随机变化**；要固定地址需要自己的域名 + Cloudflare named tunnel
-- ⚠️ **拿到地址=拿到本机 shell**（全自动模式下），只在自己设备上打开，别转发
-- 隧道只是传输层，API 令牌校验一样不少；无 token 一律 401
+- ⚠️ **拿到访问权=可操作本机项目**（全自动模式下等同 shell），只在自己设备上打开，别转发
+- 隧道只是传输层，API 鉴权一样不少；未登录或无有效令牌一律 401
 
 > 关闭窗口 / `Ctrl+C` 即停止服务；Claude 子进程会一起退出。
 
@@ -82,7 +82,7 @@ npm run doctor                         # 环境自检：claude 路径 / 版本 /
 ```bash
 npm run dev       # 服务端(7788) + Vite 热更新(5173，/api 自动代理) 并行
 npm run build     # 构建前端到 web/dist（生产模式由服务端直接 serve）
-npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/SSE/空闲回收/diff 等 12 项）
+npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/限流/WS/进程重启/增量转录/空闲回收等 100+ 项）
 ```
 
 ---
@@ -188,11 +188,12 @@ claude-web/
 │  ├─ transcripts.js          jsonl 转录解析 + fs.watch 变更监听
 │  ├─ channel.js              两条 WebSocket 通道（聊天事件 / 列表刷新）
 │  ├─ tunnel.js               公网隧道（cloudflared / localtunnel）
-│  ├─ auth.js                 访问令牌中间件
+│  ├─ auth.js                 访问令牌 / 会话 Cookie / 登录限流 / Origin 校验
+│  ├─ audit.js                审计日志（~/.claude-web/audit.jsonl）
 │  └─ config.js               启动参数与常量
-├─ web/                    前端（React 18 + TypeScript + Vite + Tailwind + shadcn/ui）
+├─ web/                    前端（React 19 + TypeScript + Vite + Tailwind + shadcn/ui）
 │  ├─ src/components/         Sidebar / ChatView / ToolCard(diff) / Markdown(shiki) / Composer / TopBar / 弹窗
-│  ├─ src/lib/                zustand store / SSE 流式组装 / API client / shiki 懒加载
+│  ├─ src/lib/                zustand store / WS 流式组装 / API client / shiki 懒加载
 │  └─ vite.config.ts          dev 代理 /api → 7788
 ├─ dev/                    mock CLI、e2e 测试、CDP 截图脚本（不影响运行）
 ├─ start.cmd / start.command / start.sh   三平台一键启动（首次自动 install + build）
