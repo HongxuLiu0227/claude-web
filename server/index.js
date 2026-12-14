@@ -23,10 +23,10 @@ const {
 } = require('./config');
 const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
 const {
-  CLAUDE_BIN, probeVersion, chats, getChat, submitMessage, stopChat,
+  CLAUDE_BIN, probeVersion, chats, getChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
-const { globalClients, attach, sseSend } = require('./channel');
+const { globalClients, attach } = require('./channel');
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const {
@@ -244,25 +244,8 @@ app.post('/api/chat', (req, res) => {
     extraArgs: typeof body.extraArgs === 'string' ? body.extraArgs : chat.extraArgs,
   };
 
-  /* 远程加固：隧道模式下「全自动」降级为「自动改文件」，除非显式 --allow-remote-bypass */
-  if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS) {
-    if (msg.permissionMode === 'bypassPermissions') {
-      msg.permissionMode = 'acceptEdits';
-      if (!chat._capNotified) {
-        chat._capNotified = true;
-        sseSend(chat, 'notice', { text: '远程访问模式下「全自动」已降级为「自动改文件」（本机加 --allow-remote-bypass 可解除）' });
-      }
-    }
-    /* extraArgs 可携带 --dangerously-skip-permissions 或加载任意 MCP server（=任意命令执行），
-     * 降级模式下整体禁用，否则权限降级形同虚设 */
-    if (msg.extraArgs) {
-      msg.extraArgs = '';
-      if (!chat._argsNotified) {
-        chat._argsNotified = true;
-        sseSend(chat, 'notice', { text: '远程访问模式下额外参数（extraArgs）已被忽略（安全限制）' });
-      }
-    }
-  }
+  /* 远程加固：隧道模式下「全自动」降级为「自动改文件」并禁用 extraArgs */
+  applyRemotePolicy(chat, msg);
 
   // cwd 只在新会话（无进程）时可由请求指定；已有进程/清理中的会话沿用 chat.cwd
   const targetCwd = (msg.cwd && !chat.proc) ? msg.cwd : chat.cwd;

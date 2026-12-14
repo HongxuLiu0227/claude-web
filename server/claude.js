@@ -155,7 +155,33 @@ function broadcastState(chat) {
   });
 }
 
+/** 远程加固策略：降级「全自动」并忽略 extraArgs（HTTP 入口与 spawn 前共用，避免重复维护两套提示） */
+function applyRemotePolicy(chat, cfg) {
+  if (!REMOTE_CAP || ALLOW_REMOTE_BYPASS) return cfg;
+  if (cfg.permissionMode === 'bypassPermissions') {
+    cfg.permissionMode = 'acceptEdits';
+    if (!chat._capNotified) {
+      chat._capNotified = true;
+      sseSend(chat, 'notice', { text: '远程访问模式下「全自动」已降级为「自动改文件」（本机加 --allow-remote-bypass 可解除）' });
+    }
+  }
+  /* extraArgs 可注入 --permission-mode / --dangerously-skip-permissions 或加载任意 MCP server，
+   * 远程降级模式下整体禁用，否则权限降级形同虚设 */
+  if (cfg.extraArgs) {
+    cfg.extraArgs = '';
+    if (!chat._argsNotified) {
+      chat._argsNotified = true;
+      sseSend(chat, 'notice', { text: '远程访问模式下额外参数（extraArgs）已被忽略（本机加 --allow-remote-bypass 可解除）' });
+    }
+  }
+  return cfg;
+}
+
 function buildArgs(chat) {
+  const effective = applyRemotePolicy(chat, {
+    permissionMode: chat.permissionMode,
+    extraArgs: chat.extraArgs,
+  });
   const a = [
     '-p',
     '--verbose',
@@ -164,20 +190,9 @@ function buildArgs(chat) {
     '--include-partial-messages',
   ];
   if (chat.sessionId) a.push('--resume', chat.sessionId);
-  a.push('--permission-mode', PERMISSION_MODES.includes(chat.permissionMode) ? chat.permissionMode : 'bypassPermissions');
+  a.push('--permission-mode', PERMISSION_MODES.includes(effective.permissionMode) ? effective.permissionMode : 'bypassPermissions');
   if (chat.model) a.push('--model', chat.model);
-
-  let extra = splitArgs(chat.extraArgs);
-  if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS && extra.length) {
-    // 远程加固：extraArgs 可注入 --permission-mode/--dangerously-skip-permissions/--allowedTools
-    // 等参数绕过权限降级（CLI 以后出现的参数为准），远程模式下整体忽略
-    extra = [];
-    if (!chat._extraArgsIgnored) {
-      chat._extraArgsIgnored = true;
-      sseSend(chat, 'notice', { text: '远程访问模式下额外参数（extraArgs）已被忽略（本机加 --allow-remote-bypass 可解除）' });
-    }
-  }
-  a.push(...extra);
+  a.push(...splitArgs(effective.extraArgs));
   return a;
 }
 
@@ -597,5 +612,5 @@ function shutdownAll() {
 
 module.exports = {
   CLAUDE_BIN, buildEnv, claudeCommand, probeVersion,
-  chats, getChat, submitMessage, stopChat, cancelRestart, terminateChat, broadcastState, shutdownAll, log,
+  chats, getChat, applyRemotePolicy, submitMessage, stopChat, cancelRestart, terminateChat, broadcastState, shutdownAll, log,
 };
