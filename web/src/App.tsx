@@ -15,6 +15,7 @@ import { Composer } from '@/components/Composer';
 import { NewChatDialog } from '@/components/NewChatDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { LoginDialog } from '@/components/LoginDialog';
+import { ImageLightbox } from '@/components/ImageLightbox';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 function boot() {
@@ -83,6 +84,7 @@ function AppContent() {
       <NewChatDialog />
       <SettingsDialog />
       <LoginDialog />
+      <ImageLightbox />
     </div>
   );
 }

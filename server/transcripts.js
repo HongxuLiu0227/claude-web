@@ -7,6 +7,7 @@ const { PROJECTS_DIR } = require('./config');
 const { broadcastSessionsChanged } = require('./channel');
 
 const scanCache = new Map(); // file -> { mtimeMs, size, ino, birthtimeMs, offset, baseMeta, meta }
+const SAFE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 
@@ -49,6 +50,7 @@ function consumeMetaLines(meta, text) {
       const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.find((b) => b && b.type === 'text')?.text : '');
       const clean = (t || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
       if (clean) meta.firstUser = clean.slice(0, 120);
+      else if (Array.isArray(c) && c.some((b) => b && b.type === 'image')) meta.firstUser = '[图片]';
     }
   }
 }
@@ -181,6 +183,7 @@ function normalizeTranscript(raw) {
       }
       if (!Array.isArray(content)) continue;
 
+      const blocks = [];
       const texts = [];
       for (const b of content) {
         if (!b) continue;
@@ -189,12 +192,19 @@ function normalizeTranscript(raw) {
           const text = contentToText(b.content);
           if (blk) { blk.result = text; blk.isError = !!b.is_error; }
           else if (text.trim()) items.push({ role: 'system', text: '工具输出：' + text.slice(0, 400) });
+        } else if (b.type === 'image' && b.source && b.source.type === 'base64') {
+          const mediaType = String(b.source.media_type || '').toLowerCase();
+          const data = typeof b.source.data === 'string' ? b.source.data.replace(/[\r\n\s]+/g, '') : '';
+          if (SAFE_IMAGE_TYPES.has(mediaType) && data && /^[A-Za-z0-9+/=]+$/.test(data)) {
+            blocks.push({ type: 'image', mediaType, data });
+          }
         } else if (b.type === 'text') {
           if (b.text && b.text.trim()) texts.push(b.text);
         }
       }
-      if (texts.length) {
-        items.push({ role: 'user', blocks: [{ type: 'text', text: texts.join('\n\n') }], ts });
+      if (texts.length) blocks.push({ type: 'text', text: texts.join('\n\n') });
+      if (blocks.length) {
+        items.push({ role: 'user', blocks, ts });
         lastAssistantId = null;
       }
       continue;

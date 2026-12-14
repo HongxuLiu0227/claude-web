@@ -79,6 +79,31 @@ function claudeCommand(extraArgs) {
     : { cmd: CLAUDE_BIN, args: extraArgs };
 }
 
+const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const MAX_IMAGES = 6;
+const MAX_IMAGE_BASE64_LEN = 7 * 1024 * 1024; // 单张约 5.25MB 原始体积
+
+/** 校验并规整前端上传的图片列表：仅允许四种安全光栅格式（拒绝 SVG 防 XSS）与合法 base64 */
+function normalizeImages(raw) {
+  if (raw == null) return { ok: true, images: [] };
+  if (!Array.isArray(raw)) return { ok: false, error: 'images 格式无效' };
+  if (raw.length > MAX_IMAGES) return { ok: false, error: `单条消息最多附加 ${MAX_IMAGES} 张图片` };
+  const images = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') return { ok: false, error: '图片条目格式无效' };
+    const mediaType = String(item.mediaType || '').toLowerCase();
+    if (!ALLOWED_IMAGE_TYPES.includes(mediaType)) {
+      return { ok: false, error: '不支持的图片格式（仅支持 PNG / JPEG / GIF / WebP）' };
+    }
+    const data = typeof item.data === 'string' ? item.data.replace(/[\r\n\s]+/g, '') : '';
+    if (!data || data.length > MAX_IMAGE_BASE64_LEN || !/^[A-Za-z0-9+/=]+$/.test(data)) {
+      return { ok: false, error: data.length > MAX_IMAGE_BASE64_LEN ? '单张图片不能超过 5MB' : '图片数据无效' };
+    }
+    images.push({ mediaType, data });
+  }
+  return { ok: true, images };
+}
+
 const CLAUDE_BIN = findClaude();
 
 /* ------------------------------------------------------------------ */
@@ -433,7 +458,7 @@ function onClaudeLine(chat, line) {
     chat.modelInfo = { id: evt.model, tools: (evt.tools || []).length };
     chat.ready = true;
     const queued = chat.pending.splice(0);
-    for (const q of queued) writeUserMessage(chat, q.text);
+    for (const q of queued) writeUserMessage(chat, q.text, q.images);
     if (!queued.length && chat.status === 'starting') chat.status = 'idle';
     broadcastState(chat);
     scheduleIdleReap(chat);
@@ -458,14 +483,28 @@ function asciiJson(obj) {
   return JSON.stringify(obj).replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-function writeUserMessage(chat, text) {
+function writeUserMessage(chat, text, images = []) {
   if (!chat.proc) return false;
   clearIdleTimer(chat);
-  const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } };
+  const content = [];
+  if (Array.isArray(images)) {
+    for (const img of images) {
+      content.push({
+        type: 'image',
+        source: { type: 'base64', media_type: img.mediaType, data: img.data },
+      });
+    }
+  }
+  // Anthropic API 要求 text 块非空；纯图片消息只发 image 块即可
+  if (text && text.trim()) {
+    content.push({ type: 'text', text });
+  }
+  if (!content.length) return false;
+  const payload = { type: 'user', message: { role: 'user', content } };
   try {
     const line = asciiJson(payload) + '\n';
     chat.proc.stdin.write(line);
-    log('send', chat.id, line.length + 'B', 'ready=' + chat.ready);
+    log('send', chat.id, line.length + 'B', `imgs=${images ? images.length : 0}`, 'ready=' + chat.ready);
     chat.status = 'running';
     broadcastState(chat);
     if (chat.sessionId || chat.id.startsWith('s:')) broadcastSessionsChanged();
@@ -513,14 +552,14 @@ function submitMessage(chat, req) {
     restartClaude(chat);
     return { ok: true };
   }
-  writeUserMessage(chat, req.text);
+  writeUserMessage(chat, req.text, req.images);
   return { ok: true };
 }
 
 function flushPending(chat) {
   if (!chat.proc) return;
   const queued = chat.pending.splice(0);
-  for (const q of queued) writeUserMessage(chat, q.text);
+  for (const q of queued) writeUserMessage(chat, q.text, q.images);
 }
 
 /** 停止：重启等待中 → 取消 respawn（旧进程清理继续）；旧进程退役中 → 无可中断；
@@ -612,6 +651,6 @@ function shutdownAll() {
 }
 
 module.exports = {
-  CLAUDE_BIN, buildEnv, claudeCommand, probeVersion,
+  CLAUDE_BIN, ALLOWED_IMAGE_TYPES, normalizeImages, buildEnv, claudeCommand, probeVersion,
   chats, getChat, applyRemotePolicy, submitMessage, stopChat, cancelRestart, terminateChat, broadcastState, shutdownAll, log,
 };

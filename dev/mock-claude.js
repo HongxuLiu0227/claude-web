@@ -188,8 +188,11 @@ rl.on('line', (line) => {
     return;
   }
   if (o.type === 'user') {
-    const text = (o.message && o.message.content && o.message.content[0] && o.message.content[0].text) || '';
-    logRec({ event: 'msg', text });
+    const blocks = (o.message && Array.isArray(o.message.content)) ? o.message.content : [];
+    const textBlk = blocks.find((b) => b && b.type === 'text');
+    const images = blocks.filter((b) => b && b.type === 'image').map((b) => b.source && b.source.media_type);
+    const text = (textBlk && textBlk.text) || '';
+    logRec({ event: 'msg', text, ...(images.length ? { images } : {}) });
     turn(text).catch((e) => { process.stderr.write('mock error: ' + e.message + '\n'); });
   }
 });

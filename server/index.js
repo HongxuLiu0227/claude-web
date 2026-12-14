@@ -23,7 +23,7 @@ const {
 } = require('./config');
 const { scanSessions, readSession, watchTranscripts } = require('./transcripts');
 const {
-  CLAUDE_BIN, probeVersion, chats, getChat, applyRemotePolicy, submitMessage, stopChat,
+  CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
 const { globalClients, attach, broadcastSessionsChanged } = require('./channel');
@@ -55,7 +55,7 @@ app.use((req, res, next) => {
 });
 
 /* --- 登录（在鉴权中间件之前，必须是开放的） --- */
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({ limit: '32mb' }));
 
 app.post('/api/login', (req, res) => {
   const ip = clientIp(req);
@@ -233,10 +233,17 @@ app.post('/api/chat', (req, res) => {
   const body = req.body || {};
   const chatId = body.chatId;
   if (!chatId) return res.status(400).json({ error: 'missing chatId' });
+  const imgCheck = normalizeImages(body.images);
+  if (!imgCheck.ok) return res.status(400).json({ error: imgCheck.error });
+  const text = String(body.text || '');
+  if (!text.trim() && !imgCheck.images.length) {
+    return res.status(400).json({ error: '消息内容不能为空' });
+  }
   const chat = getChat(chatId, body.cwd);
 
   const msg = {
-    text: String(body.text || ''),
+    text,
+    images: imgCheck.images,
     cwd: typeof body.cwd === 'string' ? body.cwd : '',
     sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
     permissionMode: PERMISSION_MODES.includes(body.permissionMode) ? body.permissionMode : chat.permissionMode,
@@ -259,7 +266,14 @@ app.post('/api/chat', (req, res) => {
     audit('chat-rejected', { ip: clientIp(req), chatId, reason: r.reason });
     return res.status(409).json({ error: r.reason });
   }
-  audit('chat', { ip: clientIp(req), chatId, cwd: chat.cwd, permissionMode: msg.permissionMode, text: msg.text.slice(0, 80) });
+  audit('chat', {
+    ip: clientIp(req),
+    chatId,
+    cwd: chat.cwd,
+    permissionMode: msg.permissionMode,
+    ...(msg.images.length ? { images: msg.images.length } : {}),
+    text: msg.text.slice(0, 80),
+  });
   res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
 });
 

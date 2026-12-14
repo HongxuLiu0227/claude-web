@@ -7,7 +7,7 @@
  */
 import { api, ApiError, wsUrl } from './api';
 import { getState, nextKey, setState, useStore } from './store';
-import type { Block, Msg } from './types';
+import type { Block, ImageAttachment, Msg } from './types';
 import { persist, scheduleRefreshSessions, setHint } from './sessions';
 
 /* 当前流式回合的元数据（高频变化，不进 store；渲染数据按帧合批快照，仅脏块换新引用） */
@@ -408,9 +408,10 @@ export function connectChatSSE(): Promise<void> {
 }
 
 /* ---- 发送 / 停止 ---- */
-export async function send(text: string) {
+export async function send(text: string, explicitImages?: ImageAttachment[]) {
   const st = getState();
-  if (!text.trim() || st.status === 'running' || st.status === 'starting') return;
+  const imgs = explicitImages ?? (st.draftImages[st.chatId] || []);
+  if ((!text.trim() && !imgs.length) || st.status === 'running' || st.status === 'starting') return;
   if (!st.chatId || !st.cwd) { setState({ newChatOpen: true }); return; }
 
   /* 发送开始时固定目标与配置（快照）：await 期间切换会话也不能把消息改投到别处 */
@@ -418,27 +419,33 @@ export async function send(text: string) {
     chatId: st.chatId,
     cwd: st.cwd,
     text,
+    images: imgs.length ? imgs.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
     sessionId: st.sessionId || undefined,
     permissionMode: st.mode,
     model: st.settings.model,
     extraArgs: st.settings.extra,
   };
 
-  const userMsg: Msg = { key: nextKey(), role: 'user', blocks: [{ type: 'text', text }] };
+  const userBlocks: Block[] = [
+    ...imgs.map((im): Block => ({ type: 'image', mediaType: im.mediaType, data: im.data })),
+    ...(text.trim() ? [{ type: 'text' as const, text }] : []),
+  ];
+  const userMsg: Msg = { key: nextKey(), role: 'user', blocks: userBlocks };
   const rev0 = st.draftRevs[st.chatId] || 0; // 发送起点的草稿代际
   useStore.setState((s) => ({
     messages: [...s.messages, userMsg],
     status: 'running',
     hint: { text: '', isErr: false },
-    drafts: { ...s.drafts, [st.chatId]: '' }, // 清空本会话草稿（程序性，不 bump 代际）
+    drafts: { ...s.drafts, [st.chatId]: '' }, // 清空本会话草稿与图片（程序性，不 bump 代际）
+    draftImages: { ...s.draftImages, [st.chatId]: [] },
   }));
   persist();
 
   await connectChatSSE();
 
   /* 撤回辅助：绑定到原会话和本次发送。
-   * - 原文始终找回：草稿自发送起未被用户改动 → 还原进 drafts[原会话]（跨会话也安全）；
-   *   用户已输入新内容 → 保留失败气泡（标记「未发送」供复制），绝不覆盖新输入
+   * - 原文与图片始终找回：草稿自发送起未被用户改动 → 还原进原会话草稿（跨会话也安全）；
+   *   用户已输入新内容/新图片 → 保留失败气泡（标记「未发送」供复制），绝不覆盖新输入
    * - 已切走会话：不在新会话的视图/提示里制造任何痕迹 */
   const rollback = (notice: string) => {
     const draftUntouched = (getState().draftRevs[req.chatId] || 0) === rev0;
@@ -447,6 +454,7 @@ export async function send(text: string) {
       const patch: Partial<ReturnType<typeof getState>> = {};
       if (draftUntouched) {
         patch.drafts = { ...s.drafts, [req.chatId]: text };
+        patch.draftImages = { ...s.draftImages, [req.chatId]: imgs };
         if (sameChat) patch.messages = s.messages.filter((m) => m.key !== userMsg.key);
       } else if (sameChat) {
         patch.messages = s.messages.map((m) => (m.key === userMsg.key ? { ...m, failed: true } : m));

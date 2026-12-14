@@ -161,6 +161,26 @@ server.on('upgrade', (req, socket, head) => {
   })()`).then(() => sleep(100)).then(() => evaluate("document.querySelector('textarea').getBoundingClientRect().height"));
   assert(tallH > baseH + 40 && Math.abs(shrunkH - baseH) <= 2, `heights: base=${baseH} tall=${tallH} shrunk=${shrunkH}`);
   console.log('✅ 多行草稿清空后输入框高度自动回缩');
+
+  // 图片附件预览条、纯图可发送状态、消息气泡图片渲染及点击放大预览（Esc 关闭）。
+  const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  await evaluate(`window.__cw.useStore.setState((s) => ({
+    drafts: { ...s.drafts, 'render-test': '' },
+    draftImages: { ...s.draftImages, 'render-test': [{ id: 'i1', mediaType: 'image/png', data: ${JSON.stringify(png1x1)}, name: 'dot.png' }] },
+    messages: [{ key: 10, role: 'user', blocks: [
+      { type: 'image', mediaType: 'image/png', data: ${JSON.stringify(png1x1)} },
+      { type: 'text', text: '看这张图' },
+    ] }],
+  })); true`);
+  await waitFor(() => evaluate("document.querySelectorAll('img').length >= 2 && !document.querySelector('button[title=\"发送\"]').disabled"), '待发缩略图与气泡图片渲染');
+  await evaluate("document.querySelector('main img').click(); true");
+  await waitFor(() => evaluate("!!document.querySelector('[aria-label=\"图片预览\"]')"), '点击图片打开大图弹层');
+  await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); true");
+  await waitFor(() => evaluate("!document.querySelector('[aria-label=\"图片预览\"]')"), 'Esc 关闭大图弹层');
+  await evaluate("document.querySelector('button[title=\"移除图片\"]').click(); true");
+  await waitFor(() => evaluate("document.querySelector('button[title=\"发送\"]').disabled"), '移除唯一图片且无文字时禁用发送');
+  assert.equal(uncaught.length, 0);
+  console.log('✅ 输入框图片预览/移除、纯图可发送状态、气泡图片与大图弹层均正常');
   await cdp('Browser.close').catch(() => {});
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
   if (ws) ws.terminate();

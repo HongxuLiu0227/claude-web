@@ -792,6 +792,75 @@ async function main() {
       s.close();
       try { lws.close(); } catch { /* ignore */ }
     }
+
+    /* ================= 多模态图片发送 & 历史图片回放 ================= */
+    {
+      const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+      // 校验拒绝：空消息、危险 SVG、超上限数量
+      const emptyReq = await postChat('img-bad', '   ', { images: [] });
+      check('空文本且无图片被拒绝（400）', emptyReq.status === 400, `HTTP ${emptyReq.status}`);
+      const svgReq = await postChat('img-bad', 'svg', { images: [{ mediaType: 'image/svg+xml', data: png1x1 }] });
+      check('SVG 图片格式被拒绝防 XSS（400）', svgReq.status === 400, `HTTP ${svgReq.status}`);
+      const tooMany = await postChat('img-bad', 'many', {
+        images: Array.from({ length: 7 }, () => ({ mediaType: 'image/png', data: png1x1 })),
+      });
+      check('超过 6 张图片被拒绝（400）', tooMany.status === 400, `HTTP ${tooMany.status}`);
+
+      // 图文混发 + 纯图片发送 → 真实写入子进程 stdin
+      const cImg = 'img-' + Date.now();
+      const sImg = openChatStream(cImg);
+      const r1 = await postChat(cImg, 'IMG-图文混发', {
+        permissionMode: 'bypassPermissions',
+        images: [{ mediaType: 'image/png', data: png1x1 }],
+      });
+      await waitFor(() => sImg.results >= 1, 15000, '图文混发完成');
+      const r2 = await postChat(cImg, '', {
+        permissionMode: 'bypassPermissions',
+        images: [{ mediaType: 'image/webp', data: png1x1 }],
+      });
+      await waitFor(() => sImg.results >= 2, 15000, '纯图发送完成');
+      const imgLogs = readMockLog().filter((r) => r.event === 'msg' && Array.isArray(r.images));
+      check('图文混发进入子进程（含 image/png 与文本）',
+        r1.status === 200 && imgLogs.some((r) => r.text === 'IMG-图文混发' && r.images[0] === 'image/png'));
+      check('纯图片发送进入子进程（空文本不报错）',
+        r2.status === 200 && imgLogs.some((r) => r.text === '' && r.images[0] === 'image/webp'));
+      sImg.close();
+
+      // 历史 .jsonl 图片回放 + 纯图首条标题兜底 + 过滤非法格式
+      const sid = 'sess-img-' + Date.now();
+      const projDir = path.join(FAKE_CLAUDE_HOME, 'projects', 'p-img');
+      fs.mkdirSync(projDir, { recursive: true });
+      const transcriptLines = [
+        JSON.stringify({
+          type: 'user',
+          sessionId: sid,
+          cwd: ROOT,
+          message: {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png1x1 } },
+              { type: 'image', source: { type: 'base64', media_type: 'image/svg+xml', data: png1x1 } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { id: 'm1', model: 'mock-model', content: [{ type: 'text', text: '这是一张 1x1 图片' }] },
+        }),
+      ];
+      fs.writeFileSync(path.join(projDir, `${sid}.jsonl`), transcriptLines.join('\n') + '\n');
+
+      const listItem = JSON.parse((await get('/api/sessions')).body).sessions.find((x) => x.id === sid);
+      check('纯图首条会话列表标题回退为 [图片]', listItem?.title === '[图片]', String(listItem?.title));
+
+      const detail = JSON.parse((await get('/api/session?id=' + sid)).body);
+      const userBlocks = detail?.items?.[0]?.blocks || [];
+      check('历史回放还原合法图片块并剥离 SVG',
+        userBlocks.length === 1 && userBlocks[0].type === 'image'
+        && userBlocks[0].mediaType === 'image/png' && userBlocks[0].data === png1x1,
+        JSON.stringify(userBlocks.map((b) => b.type + ':' + b.mediaType)));
+    }
   } finally {
     srv.kill();
     await waitFor(() => !pidAlive(srv.pid), 8000, '测试服务清理');
