@@ -153,6 +153,73 @@ async function main() {
       check(`${mode}: IPv6 等价写法共享地址`, ip('::1', { 'x-forwarded-for': '2001:0DB8:0:0::1' }) === '2001:db8::1');
     }
   }
+
+  /* 转录元信息增量解析 + 缓存失效回收测试 */
+  {
+    const projRoot = path.join(TMP, 'transcript-unit');
+    const projSub = path.join(projRoot, 'proj-a');
+    fs.mkdirSync(projSub, { recursive: true });
+    const reads = [];
+    const spyFs = {
+      ...fs,
+      readSync(fd, buf, offset, length, position) {
+        reads.push({ length, position });
+        return fs.readSync(fd, buf, offset, length, position);
+      },
+    };
+    const trSrc = fs.readFileSync(path.join(ROOT, 'server/transcripts.js'), 'utf8');
+    const trCtx = {
+      module: { exports: {} }, Buffer,
+      require: (name) => {
+        if (name === 'fs') return spyFs;
+        if (name === './config') return { PROJECTS_DIR: projRoot };
+        if (name === './channel') return { broadcastSessionsChanged() {} };
+        return require(name);
+      },
+    };
+    vm.runInNewContext(trSrc + '\nmodule.exports._cache = scanCache;', trCtx);
+    const { scanSessions, _cache } = trCtx.module.exports;
+
+    const file = path.join(projSub, 's-inc.jsonl');
+    const line1 = JSON.stringify({ type: 'user', sessionId: 's-inc', cwd: '/proj/a', message: { role: 'user', content: '你好中文测试' } }) + '\n';
+    const line2 = JSON.stringify({ type: 'assistant', message: { model: 'claude-1', content: [{ type: 'text', text: 'A'.repeat(2000) }] } }) + '\n';
+    fs.writeFileSync(file, line1 + line2);
+
+    const s1 = scanSessions();
+    check('转录首扫解析元信息正确', s1.length === 1 && s1[0].msgs === 1 && s1[0].title === '你好中文测试' && s1[0].model === 'claude-1');
+
+    // 尾部追加新行：只读新增字节，不重读前面 2KB
+    reads.length = 0;
+    const line3 = JSON.stringify({ type: 'assistant', message: { model: 'claude-2', content: [{ type: 'text', text: '新回复' }] } }) + '\n';
+    const line4 = JSON.stringify({ type: 'ai-title', aiTitle: '增量标题' }) + '\n';
+    const appendedBytes = Buffer.byteLength(line3 + line4, 'utf8');
+    fs.appendFileSync(file, line3 + line4);
+    const s2 = scanSessions();
+    check('尾部追加仅增量读取新增字节', reads.length === 1 && reads[0].length === appendedBytes && reads[0].position > 2000, JSON.stringify(reads));
+    check('增量续读正确累加 msgs 并更新 title/model', s2[0].msgs === 2 && s2[0].title === '增量标题' && s2[0].model === 'claude-2');
+
+    // 半行写入（无换行）→ 稍后补齐换行：不丢行也不重复计数
+    const line5 = JSON.stringify({ type: 'assistant', message: { model: 'claude-3', content: [{ type: 'text', text: '分段写入中文' }] } }) + '\n';
+    const half = Math.floor(line5.length / 2);
+    fs.appendFileSync(file, line5.slice(0, half));
+    const sHalf = scanSessions();
+    fs.appendFileSync(file, line5.slice(half));
+    const sFull = scanSessions();
+    check('半行写入补齐后不丢行不重算', sHalf[0].msgs === 2 && sFull[0].msgs === 3 && sFull[0].model === 'claude-3', `${sHalf[0].msgs} → ${sFull[0].msgs}`);
+
+    // 文件截断重写：自动回退全量解析
+    reads.length = 0;
+    const rewritten = JSON.stringify({ type: 'user', sessionId: 's-inc', cwd: '/proj/a', message: { role: 'user', content: '重写后' } }) + '\n'
+      + JSON.stringify({ type: 'assistant', message: { model: 'claude-new', content: [{ type: 'text', text: 'ok' }] } }) + '\n';
+    fs.writeFileSync(file, rewritten);
+    const sRewrite = scanSessions();
+    check('文件截断重写自动回退全量解析', reads.length === 1 && reads[0].position === 0 && sRewrite[0].msgs === 1 && sRewrite[0].title === '重写后');
+
+    // 文件删除后 scanCache 回收
+    fs.unlinkSync(file);
+    const sDeleted = scanSessions();
+    check('删除会话文件后 scanCache 回收失效条目', sDeleted.length === 0 && _cache.size === 0, `cache=${_cache.size}`);
+  }
   fs.mkdirSync(path.join(FAKE_CLAUDE_HOME, 'projects'), { recursive: true });
   const env = {
     ...TEST_ENV,

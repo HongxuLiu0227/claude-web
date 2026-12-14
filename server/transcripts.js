@@ -6,35 +6,34 @@ const path = require('path');
 const { PROJECTS_DIR } = require('./config');
 const { broadcastSessionsChanged } = require('./channel');
 
-const scanCache = new Map(); // file -> { mtimeMs, size, meta }
+const scanCache = new Map(); // file -> { mtimeMs, size, ino, birthtimeMs, offset, baseMeta, meta }
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 
-function contentToText(c) {
-  if (c == null) return '';
-  if (typeof c === 'string') return c;
-  if (Array.isArray(c)) {
-    return c.map((b) => {
-      if (typeof b === 'string') return b;
-      if (b && b.type === 'text') return b.text || '';
-      if (b && b.type === 'image') return '[图片]';
-      return '';
-    }).filter(Boolean).join('\n');
+function readRange(file, offset, length) {
+  if (length <= 0) return Buffer.alloc(0);
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const n = fs.readSync(fd, buf, total, length - total, offset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return total === length ? buf : buf.subarray(0, total);
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
   }
-  if (typeof c === 'object' && c.type === 'text') return c.text || '';
-  return String(c);
 }
 
-/** 解析单个转录文件，抽出列表页需要的元信息（带 mtime/size 缓存） */
-function parseTranscriptMeta(file, st) {
-  const cached = scanCache.get(file);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.meta;
+function emptyMeta(file) {
+  return { sessionId: null, cwd: null, title: null, model: null, msgs: 0, firstUser: null, file };
+}
 
-  let raw = '';
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { raw = ''; }
-
-  const meta = { sessionId: null, cwd: null, title: null, model: null, msgs: 0, firstUser: null };
-  for (const line of raw.split(/\r?\n/)) {
+function consumeMetaLines(meta, text) {
+  if (!text) return;
+  for (const line of text.split(/\r?\n/)) {
     if (!line || line[0] !== '{') continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
@@ -52,17 +51,77 @@ function parseTranscriptMeta(file, st) {
       if (clean) meta.firstUser = clean.slice(0, 120);
     }
   }
+}
+
+function contentToText(c) {
+  if (c == null) return '';
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c.map((b) => {
+      if (typeof b === 'string') return b;
+      if (b && b.type === 'text') return b.text || '';
+      if (b && b.type === 'image') return '[图片]';
+      return '';
+    }).filter(Boolean).join('\n');
+  }
+  if (typeof c === 'object' && c.type === 'text') return c.text || '';
+  return String(c);
+}
+
+/** 解析单个转录文件，抽出列表页需要的元信息（尾部追加走增量续读，截断/重写自动全量重扫） */
+function parseTranscriptMeta(file, st) {
+  const cached = scanCache.get(file);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
+    return cached.meta;
+  }
+
+  const sameFile = cached
+    && cached.ino === st.ino
+    && (st.ino !== 0 || cached.birthtimeMs === st.birthtimeMs);
+  const canIncremental = sameFile && st.size > cached.size && cached.offset <= st.size;
+
+  const baseMeta = canIncremental ? { ...cached.baseMeta } : emptyMeta(file);
+  let offset = canIncremental ? cached.offset : 0;
+
+  let buf = Buffer.alloc(0);
+  try { buf = readRange(file, offset, st.size - offset); } catch { buf = Buffer.alloc(0); }
+
+  // UTF-8 中 0x0a(\n) 不会出现在多字节字符内部，按最后一个换行切分可保证行与字符边界完整
+  const lastNl = buf.lastIndexOf(0x0a);
+  if (lastNl >= 0) {
+    consumeMetaLines(baseMeta, buf.subarray(0, lastNl + 1).toString('utf8'));
+    offset += lastNl + 1;
+  }
+
+  // 若文件末尾存在未带换行符的尾部字节，仅合并进本次返回快照，不推进 offset，
+  // 避免半行写入丢失或下次补齐换行后重复计数
+  const meta = { ...baseMeta };
+  if (lastNl + 1 < buf.length) {
+    consumeMetaLines(meta, buf.subarray(lastNl + 1).toString('utf8'));
+  }
   if (!meta.sessionId) meta.sessionId = path.basename(file, '.jsonl');
-  meta.file = file;
-  scanCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, meta });
+
+  scanCache.set(file, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    ino: st.ino,
+    birthtimeMs: st.birthtimeMs,
+    offset,
+    baseMeta,
+    meta,
+  });
   return meta;
 }
 
 /** 列出所有项目下的会话（按更新时间倒序） */
 function scanSessions() {
   const out = [];
+  const seen = new Set();
   let dirs = [];
-  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return out; }
+  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch {
+    scanCache.clear();
+    return out;
+  }
 
   for (const d of dirs) {
     if (!d.isDirectory()) continue;
@@ -75,6 +134,7 @@ function scanSessions() {
       let st;
       try { st = fs.statSync(file); } catch { continue; }
       if (!st.size) continue;
+      seen.add(file);
       const meta = parseTranscriptMeta(file, st);
       out.push({
         id: meta.sessionId,
@@ -86,6 +146,10 @@ function scanSessions() {
         model: meta.model,
       });
     }
+  }
+  // 回收磁盘上已删除会话的缓存条目，避免常驻进程内存只增不减
+  for (const file of scanCache.keys()) {
+    if (!seen.has(file)) scanCache.delete(file);
   }
   out.sort((a, b) => b.mtime - a.mtime);
   return out;
