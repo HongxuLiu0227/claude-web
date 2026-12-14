@@ -1,6 +1,7 @@
 /* 登录弹窗：远程访问时输入密码换会话 Cookie。
  * 登录成功直接刷新页面（所有连接带 Cookie 重建，最干净）。 */
 import { useState } from 'react';
+import { clearToken } from '@/lib/api';
 import { setState, useStore } from '@/lib/store';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription,
@@ -25,6 +26,7 @@ export function LoginDialog() {
         body: JSON.stringify({ password }),
       });
       if (res.ok) {
+        clearToken();
         window.location.reload();
         return;
       }

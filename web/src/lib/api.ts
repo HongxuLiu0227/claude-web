@@ -21,6 +21,10 @@ export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || '';
 }
 
+export function clearToken() {
+  try { localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -30,7 +34,9 @@ export class ApiError extends Error {
 }
 
 export async function api<T = unknown>(path: string, opts: RequestInit = {}): Promise<T> {
-  const headers = { ...(opts.headers || {}), Authorization: `Bearer ${getToken()}` } as HeadersInit;
+  const headers = new Headers(opts.headers);
+  const token = getToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) {
     // 远程模式：cookie 会话失效/未登录 → 弹密码登录框
@@ -48,15 +54,19 @@ export async function api<T = unknown>(path: string, opts: RequestInit = {}): Pr
   return (await res.json()) as T;
 }
 
-/* EventSource 不能加 header，令牌只能拼 query */
+/* EventSource 不能加 header，仅本机 token 模式才拼 query（Cookie 模式自动随请求携带） */
 export function sseUrl(path: string): string {
+  const token = getToken();
+  if (!token) return path;
   const sep = path.includes('?') ? '&' : '?';
-  return `${path}${sep}token=${encodeURIComponent(getToken())}`;
+  return `${path}${sep}token=${encodeURIComponent(token)}`;
 }
 
-/* WebSocket 通道地址（ws/wss 跟随当前页面协议，token 走 query） */
+/* WebSocket 通道地址（ws/wss 跟随当前页面协议，仅非空 token 时拼 query） */
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const token = getToken();
+  if (!token) return `${proto}//${window.location.host}${path}`;
   const sep = path.includes('?') ? '&' : '?';
-  return `${proto}//${window.location.host}${path}${sep}token=${encodeURIComponent(getToken())}`;
+  return `${proto}//${window.location.host}${path}${sep}token=${encodeURIComponent(token)}`;
 }
