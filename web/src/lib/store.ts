@@ -42,6 +42,8 @@ interface Store {
   sessions: SessionMeta[];
   sessionsLoaded: boolean;
   search: string;
+  searchMessages: boolean;
+  searchTarget?: { key: number; match: string; jump: number };
   favoritesOnly: boolean;
   messages: Msg[];
   sendIssues: SendIssue[];
@@ -83,6 +85,7 @@ export const useStore = create<Store>(() => {
     sessions: [],
     sessionsLoaded: false,
     search: '',
+    searchMessages: false,
     favoritesOnly: false,
     messages: [],
     sendIssues: [],

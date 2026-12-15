@@ -8,6 +8,7 @@ import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
 import { SessionActions } from './SessionActions';
+import { MessageResults } from './MessageResults';
 
 function timeAgo(ms: number): string {
   const d = Date.now() - ms;
@@ -101,13 +102,16 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
   const sessionId = useStore((s) => s.sessionId);
   const boot = useStore((s) => s.boot);
   const query = useStore(s => s.search);
+  const searchMessages = useStore(s => s.searchMessages);
+  const searchLabel = searchMessages ? '搜索消息' : '搜索会话';
+  const [searchRevision, refresh] = useState(0);
   const favoritesOnly = useStore(s => s.favoritesOnly);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
 
   // 仅调整侧栏的显示顺序，最近工作目录等其他地方仍按原来的更新时间排序。
   const { groups, favorites } = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = searchMessages ? '' : query.trim().toLowerCase();
     const pinned: SessionMeta[] = [];
     let favorites = 0;
     const map = new Map<string, SessionMeta[]>();
@@ -129,7 +133,7 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
       groups.unshift({ cwd: '', list: pinned, pinned: true });
     }
     return { groups, favorites };
-  }, [sessions, query, favoritesOnly]);
+  }, [sessions, query, favoritesOnly, searchMessages]);
 
   const filter = (search: string, favoritesOnly: boolean) => {
     setState({ search, favoritesOnly });
@@ -147,7 +151,7 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
   return (
     <>
       <div className="sidebar-header flex items-center justify-between px-4 h-14 border-b border-border shrink-0">
-        <div className="flex items-center gap-2 font-semibold">
+        <div className="sidebar-brand flex items-center gap-2 font-semibold">
           <span className="text-primary text-lg">✦</span> Claude Web
         </div>
         <div className="flex items-center gap-1">
@@ -170,14 +174,20 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
         </div>
       </div>
 
-      <div className="session-filters px-3 pt-3 pb-2 shrink-0 grid gap-2">
-        <div className="relative min-w-0">
+      <div className="session-filters px-3 pt-3 pb-2 shrink-0 grid grid-cols-[1fr_1.25fr] gap-2">
+        <div className="search-field col-span-full relative min-w-0">
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input
             value={query}
             onChange={(e) => filter(e.target.value, favoritesOnly)}
-            placeholder="搜索会话…"
-            aria-label="搜索会话"
+            placeholder={searchLabel + '…'}
+            aria-label={searchLabel}
+            enterKeyHint="search"
+            onKeyDown={e => {
+              if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              if (searchMessages) refresh(n => n + 1);
+              e.currentTarget.blur();
+            }}
             className="w-full rounded-lg bg-secondary border border-border pl-8 pr-9 py-1.5 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/50"
           />
           {query && (
@@ -186,6 +196,18 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
               <X size={14} />
             </button>
           )}
+        </div>
+        <div className="search-scope flex gap-1 rounded-lg bg-secondary p-1" role="group" aria-label="搜索范围">
+          {[false, true].map(messages => (
+            <button key={String(messages)} type="button" title={messages ? '搜索消息' : '搜索会话'}
+              aria-pressed={searchMessages === messages} onClick={() => setState({ searchMessages: messages })}
+              className={cn(
+                'flex-1 rounded-md min-h-7 max-lg:min-h-10 text-xs font-medium transition-colors',
+                searchMessages === messages ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+              )}>
+              {messages ? '消息' : '会话'}
+            </button>
+          ))}
         </div>
         <div className="flex gap-1 rounded-lg bg-secondary p-1" role="group" aria-label="筛选会话">
           {[false, true].map(only => (
@@ -212,6 +234,10 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
         )}
       </div>
 
+      {searchMessages ? (
+        <MessageResults key={searchRevision + ':' + favoritesOnly + ':' + query.trim()}
+          query={query.trim()} favoritesOnly={favoritesOnly} />
+      ) : (
       <div key={String(favoritesOnly)} className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 pb-2">
         {loaded && !groups.length && (
           <div className="text-center text-xs leading-6 text-muted-foreground py-8 px-2">
@@ -312,6 +338,7 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
         ))}
       </div>
 
+      )}
       <div className="sidebar-version shrink-0 px-4 py-2 border-t border-border text-[11px] text-muted-foreground truncate" title={boot?.claude}>
         {boot?.claudeVersion
           ? `Claude Code ${boot.claudeVersion.replace(' (Claude Code)', '')}`

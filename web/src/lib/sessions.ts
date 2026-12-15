@@ -1,7 +1,7 @@
 /* 会话列表 / 历史会话打开与增量刷新 / 持久化。对应旧 app.js 的会话列表分区。 */
 import { api } from './api';
 import { getState, LS, nextKey, setState } from './store';
-import type { Msg, SessionMeta } from './types';
+import type { MessageHit, Msg, SessionMeta } from './types';
 import { closeChatSSE, connectChatSSE } from './stream';
 
 export function setHint(text: string, isErr = false) {
@@ -90,15 +90,47 @@ function sessionUrl(id: string, recordKey?: string) {
   return '/api/session?id=' + encodeURIComponent(id) + (recordKey ? '&recordKey=' + encodeURIComponent(recordKey) : '');
 }
 
-export async function openSession(s: { id: string; cwd?: string; recordKey?: string }) {
+function matchesHit(item: Omit<Msg, 'key'> | undefined, hit: MessageHit) {
+  if (!item || item.role !== hit.role || (typeof item.ts === 'string' ? item.ts : null) !== hit.ts) return false;
+  // 原地改写文件时，旧下标处可能恰巧有相同的短关键词。也核对搜索时显示的上下文。
+  const fragment = hit.before.replace(/^…/, '') + hit.match + hit.after.replace(/…$/, '');
+  return item.blocks?.some(b => b?.type === 'text' && typeof b.text === 'string' && b.text.includes(fragment));
+}
+
+// 搜索结果和普通会话共用打开序号，较早的异步请求不能把页面切回旧结果。
+type SessionRef = { id: string; cwd?: string; recordKey?: string };
+export async function openSession(s: SessionRef | MessageHit, signal?: AbortSignal) {
+  const hit = 'match' in s ? s : undefined;
   const st = getState();
-  if (st.status === 'running' && !confirm('当前还有回复在进行，切换后原对话仍在后台跑。确定切换？')) return;
+  const same = hit && st.sessionId === s.id && (!st.recordKey || st.recordKey === s.recordKey);
+  if (!same && (st.status === 'running' || st.status === 'starting')
+    && !confirm('当前还有回复在进行，切换后原对话仍在后台跑。确定切换？')) return;
   const seq = ++openSeq;
-  setHint('读取会话…');
+  if (!hit) setHint('读取会话…');
   try {
-    const data = await api<SessionData>(sessionUrl(s.id, s.recordKey));
-    if (seq !== openSeq) return;
+    const data = await api<SessionData>(sessionUrl(s.id, s.recordKey), { signal });
+    if (seq !== openSeq || signal?.aborted) return;
     const items = data.items || [];
+    if (hit && (data.recordKey !== hit.recordKey || !matchesHit(items[hit.index], hit))) {
+      throw new Error('这条消息已变更，请刷新搜索结果。');
+    }
+    // 不断开当前会话的实时连接，也不改变新对话的本地 chatId 和草稿。
+    if (same) {
+      const now = getState();
+      const current = now.messages[hit.index];
+      const reuse = matchesHit(current, hit);
+      if (!reuse && (now.status === 'running' || now.status === 'starting' || now.messages !== st.messages)) {
+        throw new Error('当前对话还在更新，请等本轮结束后再定位。');
+      }
+      const messages = reuse ? now.messages : assignKeys(items);
+      setState({
+        ...(!reuse && { messages, histSig: historySig(items) }),
+        searchTarget: { key: messages[hit.index].key, match: hit.match, jump: seq },
+        sidebarOpen: false, hint: { text: '', isErr: false },
+      });
+      return;
+    }
+    const messages = assignKeys(items);
     closeChatSSE();
     setState({
       chatId: 's:' + s.id,
@@ -113,7 +145,8 @@ export async function openSession(s: { id: string; cwd?: string; recordKey?: str
       procAlive: false,
       runningInfo: null,
       modeUserSet: false, // 切换会话：跟随该会话进程的实际配置（下次 state 广播同步）
-      messages: assignKeys(items),
+      messages,
+      searchTarget: hit ? { key: messages[hit.index].key, match: hit.match, jump: seq } : undefined,
       histSig: historySig(items),
       hint: { text: '', isErr: false },
       sidebarOpen: false,
@@ -122,7 +155,8 @@ export async function openSession(s: { id: string; cwd?: string; recordKey?: str
     // 主动连上该会话事件流，切回运行中会话或多标签页查看时立即同步状态与流式输出
     void connectChatSSE();
   } catch (e) {
-    if (seq !== openSeq) return;
+    if (seq !== openSeq || signal?.aborted) return;
+    if (hit) return (e as Error).message;
     setHint('读取会话失败（记录可能已被清理）：' + (e as Error).message, true);
   }
 }
@@ -198,6 +232,7 @@ export function startNewChat(cwdRaw: string) {
     mode: getState().settings.defPerm || 'bypassPermissions',
     modeUserSet: false, // 新对话先用本地默认值；进程启动后再同步实际配置
     messages: [],
+    searchTarget: undefined,
     histSig: '',
     newChatOpen: false,
     sidebarOpen: false,
@@ -235,7 +270,7 @@ export function clearDeletedSession(id: string) {
   setState({
     chatId: '', cwd: '', sessionId: null, recordKey: undefined, modelId: '',
     cost: 0, contextTokens: 0, contextWindow: 0, status: 'idle', procAlive: false,
-    runningInfo: null, messages: [], histSig: '', sessions, sendIssues,
+    runningInfo: null, messages: [], searchTarget: undefined, histSig: '', sessions, sendIssues,
     hint: { text: '会话已删除', isErr: false },
   });
   persist();
