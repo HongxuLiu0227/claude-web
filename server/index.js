@@ -10,6 +10,7 @@
  *   WS   /api/sessions/events   全局列表变化通知（WebSocket）
  *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?,requestId?,deliveryEpoch?}
  *   POST /api/delivery          查投递回执并封存未到达的编号 {chatId,requestId,deliveryEpoch}
+ *   POST /api/approval          回答当前进程发起的一次工具审批 {chatId,approvalId,decision}
  *   POST /api/stop              interrupt 当前回合
  *   POST /api/close             关闭会话、杀子进程
  *   POST /api/pick-folder       系统目录选择对话框
@@ -44,6 +45,7 @@ const {
 const audit = require('./audit');
 const { startTunnel } = require('./tunnel');
 const { createDeliveryLedger } = require('./delivery');
+const { validDecision } = require('./approvals');
 const deliveries = createDeliveryLedger();
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
@@ -156,7 +158,7 @@ app.get('/api/bootstrap', async (req, res) => {
     claudeHome: CLAUDE_HOME,
     defaultCwd: process.cwd(),
     home: os.homedir(),
-    permissionModes: PERMISSION_MODES,
+    permissionModes: PERMISSION_MODES.filter(m => m !== 'bypassPermissions' || !REMOTE_CAP || ALLOW_REMOTE_BYPASS),
     platform: process.platform,
     remoteCap: REMOTE_CAP,
     maxMessageBytes: MAX_MESSAGE_BYTES,
@@ -172,8 +174,8 @@ app.get('/api/sessions', (req, res) => {
   const activeBySession = new Map();
   for (const chat of chats.values()) {
     if (chat.status !== 'running' && chat.status !== 'starting') continue;
-    if (chat.sessionId) activeBySession.set(chat.sessionId, chat.status);
-    if (chat.id.startsWith('s:')) activeBySession.set(chat.id.slice(2), chat.status);
+    if (chat.sessionId) activeBySession.set(chat.sessionId, chat);
+    if (chat.id.startsWith('s:')) activeBySession.set(chat.id.slice(2), chat);
   }
   const sessions = scanSessions().map((s) => {
     const marks = !s.conflict && flags[s.recordKey];
@@ -181,7 +183,11 @@ app.get('/api/sessions', (req, res) => {
       s.pinnedAt = marks.pinnedAt;
       s.favorite = marks.favorite;
     }
-    if (activeBySession.has(s.id)) s.activeStatus = activeBySession.get(s.id);
+    const active = activeBySession.get(s.id);
+    if (active) {
+      s.activeStatus = active.status;
+      if (active.proc?.approvals?.size) s.pendingApproval = true;
+    }
     return s;
   });
   res.json({ sessions, claudeHome: CLAUDE_HOME });
@@ -375,7 +381,7 @@ app.post('/api/chat', (req, res) => {
     extraArgs: typeof body.extraArgs === 'string' ? body.extraArgs : chat.extraArgs,
   };
 
-  /* 远程加固：隧道模式下「全自动」降级为「自动改文件」并禁用 extraArgs */
+  /* 远程默认人工审批。全自动和额外参数的限制也在构造 CLI 参数时执行。 */
   applyRemotePolicy(chat, msg);
 
   // cwd 只在新会话（无进程）时可由请求指定；已有进程/清理中的会话沿用 chat.cwd
@@ -407,6 +413,18 @@ app.post('/api/chat', (req, res) => {
     text: msg.text.slice(0, 80),
   });
   res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
+});
+
+/* --- 只回答已经存在的审批请求，不创建会话、不接收任何工具输入 --- */
+app.post('/api/approval', (req, res) => {
+  if (!validDecision(req.body)) return res.status(400).json({ error: '审批参数无效' });
+  const { chatId, approvalId, decision } = req.body;
+  const chat = findChat(chatId);
+  const result = chat?.proc?.approvals?.decide(approvalId, decision);
+  if (!result) return res.status(409).json({ error: '此审批已处理或已失效。' });
+  audit('approval', { ip: clientIp(req), chatId, approvalId, decision, tool: result.toolName, sent: result.ok });
+  if (!result.ok) return res.status(503).json({ error: '无法提交审批，请检查会话状态。' });
+  res.json({ ok: true });
 });
 
 /* --- 停止 --- */
@@ -564,7 +582,7 @@ if (argv.doctor) {
       // 公网访问：--tunnel（cloudflare 默认）/ --tunnel localtunnel
       tunnel = startTunnel(PORT, TOKEN, argv.tunnel);
       if (REMOTE_CAP && !ALLOW_REMOTE_BYPASS) {
-        log('🛡 远程加固：隧道模式下「全自动」已降级为「自动改文件」（--allow-remote-bypass 可解除）');
+        log('远程新对话默认人工审批，已限制全自动模式和额外启动参数。');
       }
       if (PASSWORD === TOKEN) {
         log('🔑 远程登录密码 = 上方 token（公网地址不带令牌，打开后输入此密码登录）');

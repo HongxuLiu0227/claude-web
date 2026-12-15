@@ -5,6 +5,7 @@
  *    供测试断言进程启动/退出/收到消息的顺序与次数
  *  - --mock-fail：启动即 stderr + 退出码 1（重启失败场景）
  *  - --mock-hang-exit：忽略 SIGTERM 并输出一条迟到的 result（延迟退出 + 迟到输出隔离场景）
+ *  - 人工审批模式下发送「审批命令」「审批编辑」「审批并行」模拟工具请求，不执行工具
  */
 'use strict';
 const crypto = require('crypto');
@@ -59,6 +60,9 @@ if (HANG_EXIT) {
 const SESSION = process.argv.includes('--resume')
   ? process.argv[process.argv.indexOf('--resume') + 1]
   : crypto.randomUUID();
+const MODE = process.argv.includes('--permission-mode')
+  ? process.argv[process.argv.indexOf('--permission-mode') + 1]
+  : 'bypassPermissions';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -68,7 +72,7 @@ function init() {
   emit({
     type: 'system', subtype: 'init', cwd: process.cwd(), session_id: SESSION,
     tools: ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Task', 'WebFetch'],
-    mcp_servers: [], model: 'mock-model', permissionMode: 'bypassPermissions',
+    mcp_servers: [], model: 'mock-model', permissionMode: MODE,
     apiKeySource: 'none', claude_code_version: 'mock-1.0', uuid: crypto.randomUUID(),
     // mock 附加字段：供测试断言实际启动参数与进程身份
     argv: process.argv.slice(2), pid: process.pid,
@@ -104,6 +108,56 @@ function assistantMsg(id, blocks) {
   });
 }
 
+/* 人工审批只模拟协议。先报告工具调用，再等待每项 control_response，绝不执行输入内容。 */
+const bash = { name: 'Bash', input: { command: "echo '人工审批测试'", description: '显示中文测试文字' } };
+const edit = { name: 'Edit', input: { file_path: 'src/问候.ts', old_string: '你好', new_string: '你好，世界' } };
+const approvalCases = new Map([
+  ['审批命令', [bash]], ['审批编辑', [edit]], ['审批并行', [bash, edit]],
+  ['审批取消', [bash, edit]], ['审批退出', [bash, edit]],
+]);
+let approvals = [];
+let exitOnReply = false;
+
+function requestApprovals(text) {
+  exitOnReply = text === '审批退出';
+  approvals = approvalCases.get(text).map(({ name, input }) => ({
+    id: crypto.randomUUID(), tool: { type: 'tool_use', id: 'tool_' + crypto.randomUUID(), name, input },
+  }));
+  assistantMsg('msg_' + crypto.randomUUID(), approvals.map(a => a.tool));
+  for (const { id, tool } of approvals) {
+    logRec({ event: 'approval-request', id, tool: tool.name });
+    emit({
+      type: 'control_request', request_id: id,
+      request: { subtype: 'can_use_tool', tool_use_id: tool.id, tool_name: tool.name, input: tool.input },
+    });
+  }
+  if (text === '审批取消') {
+    const cancelled = approvals.shift();
+    emit({ type: 'control_cancel_request', request_id: cancelled.id });
+  }
+}
+
+function receiveApproval(response) {
+  logRec({ event: 'approval-response', response });
+  const item = approvals.find(a => a.id === response?.request_id);
+  if (!item || item.answer || response.subtype !== 'success') return;
+  if (exitOnReply) process.exit(1); // 另一个请求仍未决时退出，验证状态清理
+  const decision = response.response?.behavior;
+  if (decision !== 'allow' && decision !== 'deny') return;
+  item.answer = (decision === 'allow' ? '已允许 ' : '已拒绝 ') + item.tool.name;
+  emit({
+    type: 'user', session_id: SESSION, uuid: crypto.randomUUID(),
+    message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: item.tool.id, content: item.answer, is_error: decision === 'deny' },
+    ] },
+  });
+  if (approvals.some(a => !a.answer)) return;
+  const result = '审批结果：' + approvals.map(a => a.answer).join('、');
+  approvals = [];
+  assistantMsg('msg_' + crypto.randomUUID(), [{ type: 'text', text: result }]);
+  emit({ type: 'result', subtype: 'success', is_error: false, result, session_id: SESSION, total_cost_usd: 0 });
+}
+
 const REPLY = `好的，我看了下这个目录。
 
 ## 结论
@@ -128,6 +182,7 @@ console.log(x); // 2
 async function turn(text) {
   if (TURN_DELAY) await sleep(TURN_DELAY);
   init();
+  if (MODE === 'manual' && approvalCases.has(text)) return requestApprovals(text);
   const msgId = 'msg_' + crypto.randomUUID().slice(0, 8);
   emit({ type: 'stream_event', session_id: SESSION, event: { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: 'mock-model', content: [] } } });
 
@@ -182,7 +237,9 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let o;
   try { o = JSON.parse(line); } catch { return; }
+  if (o.type === 'control_response') return receiveApproval(o.response);
   if (o.type === 'control_request') {
+    approvals = [];
     emit({ type: 'control_response', response: { subtype: 'success', request_id: o.request_id } });
     emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 10, num_turns: 1, result: 'interrupted', session_id: SESSION, total_cost_usd: 0.0123 });
     return;

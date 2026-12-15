@@ -315,7 +315,9 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
                     className="flex-1 min-w-0 text-left pl-3 pr-1 py-2"
                   >
                     <div className="flex items-center gap-1.5">
-                      {(s.activeStatus === 'running' || s.activeStatus === 'starting') && (
+                      {s.pendingApproval ? (
+                        <span className="shrink-0 text-xs font-medium text-amber">待审批</span>
+                      ) : (s.activeStatus === 'running' || s.activeStatus === 'starting') && (
                         <span className="run-dot shrink-0" title={s.activeStatus === 'starting' ? '启动中' : '生成中'} />
                       )}
                       <span className="text-[13px] truncate">{s.title}</span>

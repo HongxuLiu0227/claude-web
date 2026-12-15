@@ -8,6 +8,7 @@ const { spawn } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const { argv, IDLE_TIMEOUT_MIN, PERMISSION_MODES, REMOTE_CAP, ALLOW_REMOTE_BYPASS } = require('./config');
 const { sseSend, broadcastSessionsChanged } = require('./channel');
+const { createApprovals } = require('./approvals');
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 
@@ -175,7 +176,7 @@ function getChat(id, cwd) {
       clients: new Set(),
       buffer: '',
       pending: [],             // 进程还没 init 时积压的用户消息
-      permissionMode: 'bypassPermissions',
+      permissionMode: REMOTE_CAP ? 'manual' : 'bypassPermissions',
       model: '',
       extraArgs: '',
       cost: 0,
@@ -205,29 +206,30 @@ function broadcastState(chat) {
     cwd: chat.cwd,
     cost: chat.cost,
     procAlive: !!(chat.proc && !chat.proc._retired),
+    approvals: chat.proc?.approvals?.snapshot() ?? [],
     // 只有活进程才有实际运行权限；空会话不能用服务端占位值覆盖浏览器的默认选择。
     permissionMode: chat.proc && chat.spawnedConfig ? chat.spawnedConfig.permissionMode : null,
     model: chat.modelInfo ? chat.modelInfo.id : chat.model,
   });
 }
 
-/** 远程加固策略：降级「全自动」并忽略 extraArgs（HTTP 入口与 spawn 前共用，避免重复维护两套提示） */
+/** 远程旧客户端仍可能传全自动。人工审批模式下本机也不允许附加参数覆盖审批策略。 */
 function applyRemotePolicy(chat, cfg) {
-  if (!REMOTE_CAP || ALLOW_REMOTE_BYPASS) return cfg;
-  if (cfg.permissionMode === 'bypassPermissions') {
-    cfg.permissionMode = 'acceptEdits';
+  const restricted = REMOTE_CAP && !ALLOW_REMOTE_BYPASS;
+  if (restricted && cfg.permissionMode === 'bypassPermissions') {
+    cfg.permissionMode = 'manual';
     if (!chat._capNotified) {
       chat._capNotified = true;
-      sseSend(chat, 'notice', { text: '远程访问模式下「全自动」已降级为「自动改文件」（本机加 --allow-remote-bypass 可解除）' });
+      sseSend(chat, 'notice', { text: '远程访问时「全自动」已降级为「人工审批」。' });
     }
   }
   /* extraArgs 可注入 --permission-mode / --dangerously-skip-permissions 或加载任意 MCP server，
    * 远程降级模式下整体禁用，否则权限降级形同虚设 */
-  if (cfg.extraArgs) {
+  if (cfg.extraArgs && (restricted || cfg.permissionMode === 'manual')) {
     cfg.extraArgs = '';
     if (!chat._argsNotified) {
       chat._argsNotified = true;
-      sseSend(chat, 'notice', { text: '远程访问模式下额外参数（extraArgs）已被忽略（本机加 --allow-remote-bypass 可解除）' });
+      sseSend(chat, 'notice', { text: '当前权限模式已忽略额外启动参数。' });
     }
   }
   return cfg;
@@ -246,7 +248,9 @@ function buildArgs(chat) {
     '--include-partial-messages',
   ];
   if (chat.sessionId) a.push('--resume', chat.sessionId);
-  a.push('--permission-mode', PERMISSION_MODES.includes(effective.permissionMode) ? effective.permissionMode : 'bypassPermissions');
+  const mode = PERMISSION_MODES.includes(effective.permissionMode) ? effective.permissionMode : 'manual';
+  a.push('--permission-mode', mode);
+  if (mode === 'manual') a.push('--permission-prompt-tool', 'stdio');
   if (chat.model) a.push('--model', chat.model);
   a.push(...splitArgs(effective.extraArgs));
   return a;
@@ -301,6 +305,7 @@ function restartClaude(chat) {
   chat.restarting = true;
   chat.ready = false;
   old._retired = true; // 旧进程的 stdout/stderr/exit/error 全部隔离，也不能再接受消息
+  old.approvals?.clear();
   log('restart（启动配置变更）', chat.id, chat.sessionId || '');
 
   const done = (spawnNext) => {
@@ -354,6 +359,7 @@ function terminateChat(chat) {
   const p = chat.proc;
   if (!p) return Promise.resolve(true);
   p._retired = true;
+  p.approvals?.clear();
   const cleanup = new Promise((resolve) => {
     const force = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 2000);
     const timeout = setTimeout(() => {
@@ -417,15 +423,40 @@ function spawnClaude(chat) {
   chat.expectExit = false;
   chat.startedAt = Date.now();
 
+  const approvalWriteFailed = () => {
+    if (proc._retired || chat.proc !== proc) return;
+    sseSend(chat, 'error', { text: '无法向 Claude Code 传递审批决定，本轮已中断，请检查操作结果。' });
+    void terminateChat(chat);
+  };
+  proc.approvals = createApprovals({
+    canPrompt: () => chat.proc === proc && !proc._retired && !chat.stopTimer && !chat.expectExit
+      && chat.status === 'running' && chat.spawnedConfig?.permissionMode === 'manual',
+    write: (response) => {
+      try {
+        // write 返回 false 仅表示管道正在缓冲，不能再次发送。
+        if (proc.stdin.writable) {
+          proc.stdin.write(asciiJson(response) + '\n', err => { if (err) approvalWriteFailed(); });
+          return true;
+        }
+      } catch { /* 与输入管道关闭统一处理 */ }
+      approvalWriteFailed();
+      return false;
+    },
+    changed: () => {
+      broadcastState(chat);
+      broadcastSessionsChanged({ listOnly: true });
+    },
+  });
+
   const dec = new StringDecoder('utf8');
   const errDec = new StringDecoder('utf8');
   let stderrTail = ''; // 尾部 2KB，进程异常退出时随错误事件带出原因
 
   proc.stdout.on('data', (chunk) => {
-    if (proc._retired) return; // 旧进程的迟到输出直接丢弃
+    if (proc._retired || chat.proc !== proc) return; // 旧进程的迟到输出直接丢弃
     chat.buffer += dec.write(chunk);
     let i;
-    while ((i = chat.buffer.indexOf('\n')) >= 0) {
+    while (!proc._retired && (i = chat.buffer.indexOf('\n')) >= 0) {
       const line = chat.buffer.slice(0, i);
       chat.buffer = chat.buffer.slice(i + 1);
       if (line.trim()) onClaudeLine(chat, line);
@@ -444,6 +475,7 @@ function spawnClaude(chat) {
     chat.proc = null;
     chat.ready = false;
     chat.status = 'error';
+    proc.approvals.clear();
     sseSend(chat, 'error', { text: 'claude 进程错误：' + err.message + '。本次消息未能完成，请重试。' });
     broadcastState(chat);
   });
@@ -463,6 +495,7 @@ function spawnClaude(chat) {
     if (wasActive) {
       chat.status = code === 0 ? 'idle' : 'error';
     }
+    proc.approvals.clear();
     sseSend(chat, 'exit', { code, signal });
     // 非预期失败：把退出信息和 stderr 尾部带给前端，明确本次消息没有完成
     const failed = code !== 0 && !chat.expectExit;
@@ -491,6 +524,10 @@ function onClaudeLine(chat, line) {
     return;
   }
 
+  if (evt.type === 'control_request' || evt.type === 'control_cancel_request') {
+    chat.proc.approvals.handle(evt);
+    return;
+  }
   const init = evt.type === 'system' && evt.subtype === 'init';
   if (init && evt.session_id && evt.session_id !== chat.sessionId) {
     if (!bindSession(chat, evt.session_id)) {
@@ -511,6 +548,7 @@ function onClaudeLine(chat, line) {
     scheduleIdleReap(chat);
   } else if (evt.type === 'result') {
     chat.status = 'idle';
+    chat.proc.approvals.clear();
     if (typeof evt.total_cost_usd === 'number') chat.cost = evt.total_cost_usd;
     if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
     broadcastState(chat);
@@ -639,6 +677,7 @@ function stopChat(chat) {
     return;
   }
   clearIdleTimer(chat);
+  chat.proc.approvals.clear();
   const req = {
     type: 'control_request',
     request_id: crypto.randomUUID(),

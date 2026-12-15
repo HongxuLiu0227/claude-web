@@ -1,4 +1,4 @@
-/* 浏览器端验证「生成中切换权限 → 下一条消息携带新权限」全链路：
+/* 浏览器端验证权限切换与人工审批全链路：
  * mock 服务端 + 无头 Chrome 真实点击（Radix Select 需要真实鼠标事件）。
  * 用法：node dev/cdp-perm.js   （自起自停，依赖本机 Chrome）
  *
@@ -7,7 +7,9 @@
  *  2. 下一条消息在 mock 进程记录中以 --permission-mode plan 的新进程执行
  *  3. 设置默认 plan 后，新对话不继承上一会话的 bypass，空 WS 首帧也不覆盖默认值
  *  4. 新对话第一条消息的实际启动参数为 plan
+ *  5. 远程默认人工审批，桌面/手机允许、拒绝、切换会话、停止时只处理对应的请求
  */
+const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -17,6 +19,7 @@ const ROOT = path.join(__dirname, '..');
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const PORT_CDP = 9343;
 const PORT_SRV = 7795;
+const PORT_REMOTE = 7797;
 const TOKEN = 'cdp-perm-token';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-cdp-perm-'));
 const MOCK_LOG = path.join(TMP, 'mock.jsonl');
@@ -25,9 +28,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   /* ---- mock 服务端 ---- */
   fs.mkdirSync(path.join(TMP, 'claude-home', 'projects'), { recursive: true });
-  const srv = spawn(process.execPath, [
+  const mockServer = (port, ...args) => spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
-    '--port', String(PORT_SRV), '--open', 'false', '--token', TOKEN,
+    '--host', '127.0.0.1', '--port', String(port), '--open', 'false', '--token', TOKEN, ...args,
   ], {
     env: {
       ...process.env,
@@ -38,7 +41,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  srv.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
+  const srv = mockServer(PORT_SRV);
+  // 不建公网隧道。不同端口使 Chrome 的本地权限偏好与远程默认值相互隔离。
+  const remote = mockServer(PORT_REMOTE, '--secure-remote');
+  for (const server of [srv, remote]) {
+    server.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
+  }
   await sleep(1200);
 
   const chrome = spawn(CHROME, [
@@ -77,11 +85,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     const jsErrors = [];
     const frames = [];
+    const decisions = [];
     ws.addEventListener('message', (e) => {
       const m = JSON.parse(e.data);
       if (m.method === 'Runtime.exceptionThrown') jsErrors.push(JSON.stringify(m.params.exceptionDetails).slice(0, 300));
       if (m.method === 'Network.webSocketFrameReceived') {
         try { frames.push(JSON.parse(m.params.response.payloadData)); } catch { /* not JSON */ }
+      }
+      if (m.method === 'Network.requestWillBeSent' && m.params.request.url.endsWith('/api/approval')) {
+        decisions.push(JSON.parse(m.params.request.postData));
       }
     });
 
@@ -92,7 +104,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     };
     const waitForJs = async (expr, description) => {
       for (let i = 0; i < 50; i++) {
-        if (await evaluate(expr)) return;
+        if (await (typeof expr === 'function' ? expr() : evaluate(expr))) return;
         await sleep(100);
       }
       throw new Error('等待页面状态超时: ' + description);
@@ -148,6 +160,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await sleep(400);
 
     /* 发第一条（默认全自动） */
+    assert.equal(await evaluate('window.__cw.useStore.getState().mode'), 'bypassPermissions', '本机默认仍为全自动');
     await typeIn('textarea', 'CDP-PERM 第一条');
     await click(`[...document.querySelectorAll('button')].find(x => x.title === '发送')`);
     if (!(await waitStatus('生成中', 10000))) throw new Error('未进入生成中');
@@ -246,6 +259,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${resetToDefault ? '✅' : '❌'} 新对话采用设置中的 plan，不继承上一会话的全自动`);
     console.log(`${emptyStatePreserved ? '✅' : '❌'} 空会话首帧 permissionMode=null，页面仍为只读规划`);
     console.log(`${defaultApplied ? '✅' : '❌'} 新对话首条恰好执行一次，实际 argv 含 --permission-mode plan`, defaultArgv.join(' '));
+    assert.equal(remote.exitCode, null, '远程模式测试服务启动失败');
+    await require('./approval-browser-checks')({
+      url: `http://127.0.0.1:${PORT_REMOTE}/?token=${TOKEN}`,
+      project: path.join(TMP, 'claude-home', 'projects', 'approval'),
+      send, evaluate, click, typeIn, waitFor: waitForJs, decisions,
+    });
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
 
     const pass = notReverted && msg2 && isNewProc && hasPlan
@@ -255,6 +274,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   } finally {
     try { chrome.kill(); } catch { /* ignore */ }
     srv.kill();
+    remote.kill();
     await sleep(300);
     fs.rmSync(TMP, { recursive: true, force: true });
   }

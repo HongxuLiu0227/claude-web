@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { BootInfo, ImageAttachment, Msg, SendIssue, SessionMeta, Status } from './types';
+import type { Approval, BootInfo, ImageAttachment, Msg, SendIssue, SessionMeta, Status } from './types';
 
 /* localStorage 封装：键统一 cw. 前缀，与老版本一致，用户数据不丢 */
 export const LS = {
@@ -31,6 +31,7 @@ interface Store {
   sessionId: string | null;
   recordKey?: string; // 打开历史记录时确认的文件标识
   status: Status;
+  approvals: Approval[]; // 当前连接最后一次 state 的快照，不写入历史和 localStorage
   procAlive: boolean; // 当前会话在服务端是否有存活的 claude 子进程
   cost: number;
   contextTokens: number; // 最新一轮 assistant 占用的上下文 token 数
@@ -74,6 +75,7 @@ export const useStore = create<Store>(() => {
     cwd: '',
     sessionId: null,
     status: 'idle',
+    approvals: [],
     procAlive: false,
     cost: 0,
     contextTokens: 0,
@@ -107,6 +109,31 @@ export const useStore = create<Store>(() => {
 
 export const setState = (p: Partial<Store>) => useStore.setState(p);
 export const getState = () => useStore.getState();
+
+// 远程初次连接不继承本地或老版本的自动放行偏好。
+export function settingsKey(boot: BootInfo | null) {
+  return boot?.remoteCap && boot.permissionModes.includes('manual') ? 'remoteSettings' : 'settings';
+}
+
+export function applyBoot(boot: BootInfo) {
+  const s = getState();
+  const key = settingsKey(boot);
+  if (key === 'settings' && key === settingsKey(s.boot)) {
+    setState({ boot });
+    return;
+  }
+  const defaults = key === 'remoteSettings'
+    ? { ...defaultSettings, model: s.settings.model, defPerm: 'manual' }
+    : defaultSettings;
+  const saved = LS.get<Settings>(key, defaults);
+  const defPerm = boot.permissionModes.includes(saved?.defPerm) ? saved.defPerm : defaults.defPerm;
+  // 首次加载的 WS 可能早于 bootstrap。重新登录则恢复默认，等新连接报告进程实际配置。
+  setState({
+    boot, settings: { ...defaults, ...saved, defPerm },
+    mode: !s.boot && s.procAlive ? s.mode : defPerm,
+    modeUserSet: false,
+  });
+}
 
 /* Msg.key 自增分配 */
 let keyCounter = 1;
