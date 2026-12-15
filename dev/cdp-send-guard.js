@@ -100,6 +100,13 @@ const check = (name, ok, detail = '') => {
       if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails).slice(0, 400));
       return r.result.value;
     };
+    const waitFor = async (expr, label) => {
+      for (let i = 0; i < 200; i++) {
+        if (typeof expr === 'function' ? expr() : await evaluate(expr)) return;
+        await sleep(50);
+      }
+      throw new Error('等待超时：' + label);
+    };
     const click = async (findExpr) => {
       const rect = await evaluate(`(() => {
         const el = ${findExpr};
@@ -148,7 +155,7 @@ const check = (name, ok, detail = '') => {
       };
     ` });
     await send_('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
-    await sleep(3500);
+    await waitFor('!!window.__cw?.useStore.getState().boot', '应用启动');
 
     /* fetch 打点：记录每次 /api/chat 的请求与响应，便于诊断 */
     await evaluate(`(() => {
@@ -298,14 +305,6 @@ const check = (name, ok, detail = '') => {
     check('T6b 旧原文保留为失败气泡（可找回）', await evaluate(`document.body.innerText.includes('T6B-被拒文') && document.body.innerText.includes('未发送')`));
     check('T6b 被拒文未进入进程', !mockMsgs().includes('T6B-被拒文'), '');
     check('T6b 有服务端原因提示', await evaluate(`document.body.innerText.includes('正在生成中')`));
-
-    const waitFor = async (expr, label) => {
-      for (let i = 0; i < 200; i++) {
-        if (typeof expr === 'function' ? expr() : await evaluate(expr)) return;
-        await sleep(50);
-      }
-      throw new Error('等待超时：' + label);
-    };
 
     /* T7：页面在生成中断开，独立观察连接等待同一轮的 result 和空闲状态 */
     await newChat();

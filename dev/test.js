@@ -1,5 +1,5 @@
 /* 自包含端到端测试：用 dev/mock-claude.js 冒充 claude CLI 起服务器。
- * 覆盖：鉴权、静态文件/目录穿越、SSE、空闲回收、resume、列表推送，
+ * 覆盖：鉴权、静态文件/目录穿越、WebSocket、空闲回收、resume、列表推送，
  *       以及「启动配置变更 → 重启生效」全链路（含竞态与失败场景）。
  *
  * 断言依据两类信号（不只看接口返回）：
@@ -125,7 +125,8 @@ async function waitFor(cond, timeoutMs, what) {
     if (cond()) return true;
     await sleep(100);
   }
-  console.log(`  (等待超时: ${what})`);
+  // 许多调用只等待事件，不再检查返回值。超时也要计入最终退出码。
+  check(what, false, `等待 ${timeoutMs} ms 超时`);
   return false;
 }
 
@@ -278,7 +279,7 @@ async function main() {
   srv.stdout.on('data', (d) => { if (String(d).includes('ready')) ready = true; });
   srv.stderr.on('data', (d) => process.stderr.write('[server-stderr] ' + d));
   if (!(await waitFor(() => ready, 10000, '服务器启动'))) {
-    check('服务器启动', false); srv.kill(); process.exit(1);
+    srv.kill(); process.exit(1);
   }
   check('服务器启动', true);
 

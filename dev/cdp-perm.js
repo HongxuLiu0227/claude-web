@@ -132,7 +132,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     };
 
     await send('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
-    await sleep(3500);
+    await waitForJs('!!window.__cw?.useStore.getState().boot', '应用启动');
 
     /* 新建对话 */
     await click(`[...document.querySelectorAll('button')].find(x => x.title === '新建对话')`);

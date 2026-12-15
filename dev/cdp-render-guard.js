@@ -71,8 +71,13 @@ server.on('upgrade', (req, socket, head) => {
   const portFile = path.join(TMP, 'DevToolsActivePort');
   await waitFor(() => fs.existsSync(portFile), '浏览器启动');
   const cdpPort = fs.readFileSync(portFile, 'utf8').split('\n')[0];
-  const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-  ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+  let page;
+  await waitFor(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+    page = targets.find((t) => t.type === 'page');
+    return page?.webSocketDebuggerUrl;
+  }, 'Chrome 创建页面');
+  ws = new WebSocket(page.webSocketDebuggerUrl);
   await once(ws, 'open');
   let id = 0;
   const waiting = new Map();

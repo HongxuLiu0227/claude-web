@@ -12,7 +12,7 @@
 
 ## 快速开始
 
-1. 确认装过 [Node.js](https://nodejs.org) 18+ 和 Claude Code CLI（`claude` 命令能跑、已登录）。
+1. 装好 [Node.js](https://nodejs.org)（推荐与 CI 一致的 24.x）和 Claude Code CLI（`claude` 命令能跑、已登录）。
 2. 首次运行装依赖并构建前端：`npm install && npm run build`
 3. 启动：
 
@@ -81,6 +81,7 @@ npm run doctor                         # 环境自检：claude 路径 / 版本 /
 
 ```bash
 npm run dev       # 服务端(7788) + Vite 热更新(5173，/api 自动代理) 并行
+npm -w web run lint  # 用 oxlint 检查前端代码
 npm run build     # 构建前端到 web/dist（生产模式由服务端直接 serve）
 npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/限流/WS/进程重启/增量转录/空闲回收等 100+ 项）
 # 构建后可用本机 Chrome 跑浏览器回归
@@ -88,6 +89,14 @@ node dev/cdp-perm.js          # 权限切换和新对话默认值
 node dev/cdp-send-guard.js    # 发送、重连、切换会话时的延迟响应
 node dev/cdp-render-guard.js  # 渲染容错、图片、上下文用量与手机布局
 ```
+
+### 持续集成（CI）
+
+推送到 `main`、创建或更新拉取请求（PR）时，GitHub Actions 会运行 [CI 工作流](.github/workflows/ci.yml)。也可以在 [Actions → CI](https://github.com/HongxuLiu0227/claude-web/actions/workflows/ci.yml) 点击 **Run workflow** 手动运行。
+
+每次运行使用一台临时 Ubuntu 机器和 Node.js 24。先用 `npm ci` 按锁文件安装依赖，再依次运行上面的 lint、构建、`npm test` 和三组无头 Chrome 测试。浏览器打开的是刚构建的页面。测试使用模拟 CLI 和临时数据，无需 Claude 账号或 API 密钥，也不会启动公网隧道。
+
+如果检查失败，在 **Actions → CI** 里点开对应记录，展开 **Build and test** 中标红的步骤查看日志。修复后再次推送即可复测。CI 只检查代码，不会部署服务。
 
 ---
 
