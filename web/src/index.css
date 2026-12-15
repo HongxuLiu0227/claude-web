@@ -146,6 +146,7 @@ body {
   .search-field { grid-column: auto; }
   .search-summary button { height: 28px; }
   .search-hit { padding-block: 4px; }
+  [data-project-toggle] { min-height: 28px; }
   .session-filters {
     grid-template-columns: minmax(0, 1fr) 7.5rem;
     align-items: center;
