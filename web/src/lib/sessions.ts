@@ -216,8 +216,7 @@ export function recentCwds(): string[] {
   return [...new Set([...fromSessions, ...saved])].filter(Boolean).slice(0, 10);
 }
 
-export function startNewChat(cwdRaw: string) {
-  const cwd = cwdRaw.trim().replace(/^["']|["']$/g, '');
+export function startNewChat(cwd: string) {
   if (!cwd) return;
   openSeq++;
   const list = [cwd, ...LS.get<string[]>('recentCwds', []).filter((c) => c !== cwd)].slice(0, 12);

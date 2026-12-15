@@ -600,11 +600,14 @@ async function main() {
     {
       const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-cap-'));
       fs.mkdirSync(path.join(tmp3, 'claude-home', 'projects'), { recursive: true });
+      const roots = ['工作区 一', '工作区 二'].map(name => path.join(fs.realpathSync(tmp3), name));
+      for (const root of roots) fs.mkdirSync(root);
       const port3 = PORT + 2;
       const base3 = `http://127.0.0.1:${port3}`;
       const srv3 = spawn(process.execPath, [
         path.join(ROOT, 'server', 'index.js'),
         '--port', String(port3), '--open', 'false', '--token', TOKEN, '--tunnel', 'none',
+        '--browse-root', roots[0], '--browse-root=' + roots[1], '--browse-root', roots[0],
       ], {
         env: { ...TEST_ENV, CLAUDE_EXE: path.join(__dirname, 'mock-claude.js'), CLAUDE_CONFIG_DIR: path.join(tmp3, 'claude-home'), MOCK_LOG },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -642,10 +645,16 @@ async function main() {
       check('降级模式 extraArgs 被整体忽略', !argv2.includes('--mock-marker-xyz') && !argv2.includes('--dangerously-skip-permissions'), argv2.join(' '));
       check('extraArgs 被忽略有明确提示', s9.notices.some((n) => n.includes('忽略')), s9.notices.join(' | '));
       s9.close();
-      await checkApprovals(base3);
-      srv3.kill();
-      await waitFor(() => !pidAlive(srv3.pid), 8000, 'srv3 退出');
-      fs.rmSync(tmp3, { recursive: true, force: true });
+      try {
+        const { checkRoots, checkFolders } = require('./folder-checks');
+        checkRoots(tmp3, roots[0], roots[1], check);
+        await checkFolders({ local: BASE, remote: base3, TOKEN, roots, check });
+        await checkApprovals(base3);
+      } finally {
+        srv3.kill();
+        await waitFor(() => !pidAlive(srv3.pid), 8000, 'srv3 退出');
+        fs.rmSync(tmp3, { recursive: true, force: true });
+      }
     }
 
     const distDir = path.join(ROOT, 'web', 'dist');

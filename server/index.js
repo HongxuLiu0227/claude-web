@@ -14,6 +14,7 @@
  *   POST /api/stop              interrupt 当前回合
  *   POST /api/close             关闭会话、杀子进程
  *   POST /api/pick-folder       系统目录选择对话框
+ *   POST /api/folders           远程工作目录列表与选择
  * 除静态资源外全部需要访问令牌（query.token 或 Authorization: Bearer）。 */
 const fs = require('fs');
 const os = require('os');
@@ -46,6 +47,7 @@ const audit = require('./audit');
 const { startTunnel } = require('./tunnel');
 const { createDeliveryLedger } = require('./delivery');
 const { validDecision } = require('./approvals');
+const { createFolderBrowser } = require('./folders');
 const deliveries = createDeliveryLedger();
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
@@ -161,6 +163,7 @@ app.get('/api/bootstrap', async (req, res) => {
     permissionModes: PERMISSION_MODES.filter(m => m !== 'bypassPermissions' || !REMOTE_CAP || ALLOW_REMOTE_BYPASS),
     platform: process.platform,
     remoteCap: REMOTE_CAP,
+    remoteFolders: REMOTE_CAP,
     maxMessageBytes: MAX_MESSAGE_BYTES,
     deliveryEpoch: deliveries.epoch,
     cookieAuth: checkSession(parseCookies(req)[COOKIE_NAME]),
@@ -450,9 +453,11 @@ app.post('/api/close', async (req, res) => {
 });
 
 /* --- 选择文件夹 --- */
+app.post('/api/folders', createFolderBrowser(REMOTE_CAP, argv['browse-root']));
+
 app.post('/api/pick-folder', async (req, res) => {
   if (REMOTE_CAP) {
-    return res.status(403).json({ error: '远程访问模式不支持本机目录选择弹窗，请手动输入或选择最近目录' });
+    return res.status(403).json({ error: '远程访问时请使用网页中的目录选择器、手动输入或选择最近目录' });
   }
   const picked = await pickFolder();
   res.json({ path: picked || null });

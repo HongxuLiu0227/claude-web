@@ -57,6 +57,22 @@ npm run doctor                         # 环境自检：claude 路径 / 版本 /
 
 > 关闭窗口 / `Ctrl+C` 即停止服务；Claude 子进程会一起退出。
 
+### 在远程设备上选择工作目录
+
+使用 `--tunnel` 或 `--secure-remote` 启动后，在手机或另一台电脑上点「新建对话」→「浏览…」。这里看到的是**运行 Claude Web 的电脑**上的文件夹。本机模式仍会打开系统选择窗口。
+
+1. 默认从「桌面」「文稿」或「启动项目」进入。「启动项目」是启动服务时所在的目录。不存在的入口会跳过，指向同一目录的入口只显示一次。
+2. 点文件夹进入下一级，也可以点路径中的目录名返回。筛选框只查当前层，每次最多显示 100 项。列表不显示普通文件、以点开头的子目录或符号链接。
+3. 点「选择当前目录」把路径填回弹窗，检查后再点「开始」。点「取消」会保留之前填写的路径。
+
+想只展示自己常用的项目，可以在启动时多次指定 `--browse-root`。下面的命令会用两个自选入口**替换**默认列表。
+
+```bash
+node server/index.js --tunnel --browse-root "$HOME/Code" --browse-root "$HOME/Desktop/学习项目"
+```
+
+这个设置只控制「浏览」里能看到的范围。手动输入路径、最近目录和 Claude Code 自身的文件访问权限都不受它限制。
+
 ### 关于访问令牌与远程安全
 
 **本机模式**（默认）：启动时生成随机 token，自动拼进打开的浏览器 URL，所有 API 校验。
@@ -86,7 +102,7 @@ npm -w web run lint  # 用 oxlint 检查前端代码
 npm run build     # 构建前端到 web/dist（生产模式由服务端直接 serve）
 npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/限流/WS/进程重启/增量转录/空闲回收等 100+ 项）
 # 构建后可用本机 Chrome 跑浏览器回归
-node dev/cdp-perm.js          # 权限切换、远程默认值、桌面和手机审批
+node dev/cdp-perm.js          # 权限切换、桌面和手机审批、本机与远程目录选择
 node dev/cdp-send-guard.js    # 置顶与收藏、Markdown 下载、全文搜索、图文重试、回执核对、断线恢复和会话切换
 node dev/cdp-render-guard.js  # 渲染容错、图片、上下文用量与手机布局
 ```
@@ -257,6 +273,7 @@ claude-web/
 │  ├─ index.js                路由 / 静态服务 / WS upgrade / 自检 / 启动
 │  ├─ claude.js               claude 进程管理：spawn / resume / 空闲回收 / interrupt
 │  ├─ approvals.js            当前进程的工具审批、单次决策和撤销
+│  ├─ folders.js              远程工作目录入口、分层浏览与选择
 │  ├─ transcripts.js          jsonl 转录解析 + fs.watch 变更监听
 │  ├─ session-flags.js        按转录文件标识保存置顶和收藏
 │  ├─ search.js               消息搜索请求和后台线程管理

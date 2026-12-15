@@ -8,12 +8,14 @@
  *  3. 设置默认 plan 后，新对话不继承上一会话的 bypass，空 WS 首帧也不覆盖默认值
  *  4. 新对话第一条消息的实际启动参数为 plan
  *  5. 远程默认人工审批，桌面/手机允许、拒绝、切换会话、停止时只处理对应的请求
+ *  6. 本机仍调用系统选择器，远程选择目录后以正确的 cwd 和人工审批启动
  */
 const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const folderChecks = require('./folder-browser-checks');
 
 const ROOT = path.join(__dirname, '..');
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -43,7 +45,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   });
   const srv = mockServer(PORT_SRV);
   // 不建公网隧道。不同端口使 Chrome 的本地权限偏好与远程默认值相互隔离。
-  const remote = mockServer(PORT_REMOTE, '--secure-remote');
+  const roots = folderChecks.createRoots(TMP);
+  const remote = mockServer(PORT_REMOTE, '--secure-remote', ...roots.flatMap(p => ['--browse-root', p]));
   for (const server of [srv, remote]) {
     server.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
   }
@@ -126,7 +129,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     };
     const typeIn = async (selector, text) => evaluate(`(() => {
       const ta = document.querySelector(${JSON.stringify(selector)});
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ta), 'value').set;
       setter.call(ta, ${JSON.stringify(text)});
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       return 'ok';
@@ -149,13 +152,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     /* 新建对话 */
     await click(`[...document.querySelectorAll('button')].find(x => x.title === '新建对话')`);
     await sleep(400);
-    await evaluate(`(() => {
-      const input = [...document.querySelectorAll('input')].find(x => x.placeholder === '/path/to/project');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-      setter.call(input, ${JSON.stringify(ROOT)});
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      return 'ok';
-    })()`);
+    await folderChecks.checkLocal({ picked: roots[0], evaluate, click, waitFor: waitForJs });
     await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
     await sleep(400);
 
@@ -221,11 +218,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     await click(`[...document.querySelectorAll('button')].find(x => x.title === '新建对话')`);
     await sleep(200);
-    await evaluate(`(() => {
-      const input = [...document.querySelectorAll('input')].find(x => x.placeholder === '/path/to/project');
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(ROOT)});
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
+    await typeIn('input[placeholder="/path/to/project"]', roots[1]);
     await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
     await waitForJs(`window.__cw.useStore.getState().chatId !== ${JSON.stringify(previousChatId)} && !document.querySelector('[role="dialog"]')`, '新对话创建并关闭弹窗');
     const freshMode = await evaluate(`window.__cw.useStore.getState().mode`);
@@ -265,6 +258,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       project: path.join(TMP, 'claude-home', 'projects', 'approval'),
       send, evaluate, click, typeIn, waitFor: waitForJs, decisions,
     });
+    await folderChecks.checkRemote({ roots, send, evaluate, click, typeIn, waitFor: waitForJs, frames });
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
 
     const pass = notReverted && msg2 && isNewProc && hasPlan
