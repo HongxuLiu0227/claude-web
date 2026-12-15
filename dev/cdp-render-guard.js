@@ -310,6 +310,10 @@ server.on('upgrade', (req, socket, head) => {
   assert.equal(uncaught.length, 0);
   console.log('✅ 顶栏上下文水位（200k/[1m]/高水位预警）与侧边栏重命名/两步删除交互均正常');
 
+  const collapse = require('./sidebar-collapse-checks');
+  listedSessions = collapse.sessions;
+  await collapse.check({ cdp, evaluate, waitFor });
+
   listedSessions = Array.from({ length: 10 }, (_, i) => ({
     id: 'phone-' + i, recordKey: 'record-' + i, title: '联调 ' + i, cwd: '/tmp/phone-' + i, mtime: Date.now(), msgs: 1,
     favorite: i === 1, pinnedAt: i === 1 ? Date.now() : null,

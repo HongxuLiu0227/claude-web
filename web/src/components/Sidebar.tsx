@@ -1,9 +1,9 @@
 /* 侧边栏：置顶区、按项目分组的历史会话、收藏筛选与搜索。
  * 桌面常驻，移动端用模态抽屉，只挂载一份会话列表。 */
 import { useEffect, useMemo, useState } from 'react';
-import { Pin, Plus, Search, Star, X } from 'lucide-react';
+import { ChevronRight, Pin, Plus, Search, Star, X } from 'lucide-react';
 import { Dialog } from 'radix-ui';
-import { setState, useStore } from '@/lib/store';
+import { LS, setState, useStore } from '@/lib/store';
 import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib/sessions';
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
@@ -28,6 +28,70 @@ function shortPath(p: string): string {
 }
 
 const desktop = window.matchMedia('(min-width: 64rem)');
+
+// 保存在常驻侧栏，关闭手机抽屉或切换布局不会重置。完整路径用来区分同名项目。
+function useProjectCollapse() {
+  const [saved, setSaved] = useState(() => {
+    const paths = LS.get<unknown>('collapsedProjects', []);
+    return new Set<string>(Array.isArray(paths) ? paths.filter(p => typeof p === 'string') : []);
+  });
+  const [temporary, setTemporary] = useState(() => new Set<string>());
+  const filtering = useStore(s => s.favoritesOnly || !!s.search.trim());
+  const collapsed = filtering ? temporary : saved;
+
+  function toggleProject(cwd: string) {
+    const next = new Set(collapsed);
+    if (!next.delete(cwd)) next.add(cwd);
+    if (filtering) {
+      setTemporary(next);
+    } else {
+      setSaved(next);
+      LS.set('collapsedProjects', [...next]);
+    }
+  }
+
+  // 每次更换筛选条件都先展示所有匹配项，不改变「全部」里的折叠偏好。
+  function filter(search: string, favoritesOnly: boolean) {
+    if (temporary.size) setTemporary(new Set());
+    setState({ search, favoritesOnly });
+  }
+
+  return { collapsed, toggleProject, filter };
+}
+
+function ProjectButton({ cwd, label, list, collapsed, onToggle, current }: {
+  cwd: string;
+  label: string;
+  list: SessionMeta[];
+  collapsed: boolean;
+  onToggle: () => void;
+  current: boolean;
+}) {
+  const pending = collapsed && list.some(s => s.pendingApproval);
+  const running = collapsed && list.some(s => s.activeStatus);
+  return (
+    <button type="button" data-project-toggle={cwd} title={cwd || '未指定项目'} aria-expanded={!collapsed}
+      onClick={e => {
+        const button = e.currentTarget;
+        onToggle();
+        // 从长列表中段点击吸顶标题后，仍能在原处找到它并重新展开。
+        if (!collapsed) requestAnimationFrame(() => button.scrollIntoView({ block: 'nearest' }));
+      }}
+      className={cn(
+        'sticky top-0 z-10 flex w-full min-h-8 max-lg:min-h-11 items-center gap-1.5 rounded-lg bg-card px-2 text-left text-xs font-medium',
+        'hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary',
+        collapsed && current ? 'text-primary' : 'text-muted-foreground',
+      )}>
+      <ChevronRight size={14} className={cn('shrink-0 motion-safe:transition-transform', !collapsed && 'rotate-90')} />
+      <span className="flex-1 truncate">{label || '未指定项目'}</span>
+      {collapsed && current && <span className="sr-only">当前会话所在项目</span>}
+      {pending ? <span className="shrink-0 text-amber">待审批</span> : running && (
+        <span className="run-dot shrink-0" title="运行中"><span className="sr-only">运行中</span></span>
+      )}
+      <span className="shrink-0 tabular-nums text-muted-foreground">{list.length}<span className="sr-only"> 个会话</span></span>
+    </button>
+  );
+}
 
 // 请求可能晚于手机抽屉关闭，操作进度和错误跟随常驻组件。
 function useSessionFlags() {
@@ -57,6 +121,7 @@ function useSessionFlags() {
 
 export function Sidebar() {
   const flags = useSessionFlags();
+  const projects = useProjectCollapse();
   const open = useStore((s) => s.sidebarOpen);
   const [wide, setWide] = useState(desktop.matches);
   useEffect(() => {
@@ -71,7 +136,7 @@ export function Sidebar() {
   if (wide) {
     return (
       <aside className="hidden lg:flex w-72 shrink-0 flex-col bg-card border-r border-border [container:sidebar/size]">
-        <SidebarContent {...flags} />
+        <SidebarContent {...flags} {...projects} />
       </aside>
     );
   }
@@ -88,7 +153,7 @@ export function Sidebar() {
           }}>
           <aside className="fixed left-0 top-[var(--view-top)] z-50 flex h-[var(--view-height)] w-[min(20rem,88vw)] flex-col bg-card border-r border-border animate-in slide-in-from-left [container:sidebar/size]">
             <Dialog.Title className="sr-only">会话列表</Dialog.Title>
-            <SidebarContent {...flags} />
+            <SidebarContent {...flags} {...projects} />
           </aside>
         </Dialog.Content>
       </Dialog.Portal>
@@ -96,7 +161,9 @@ export function Sidebar() {
   );
 }
 
-function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnType<typeof useSessionFlags>) {
+function SidebarContent({
+  saving, flagError, setFlagError, changeFlag, collapsed, toggleProject, filter,
+}: ReturnType<typeof useSessionFlags> & ReturnType<typeof useProjectCollapse>) {
   const sessions = useStore((s) => s.sessions);
   const loaded = useStore((s) => s.sessionsLoaded);
   const chatId = useStore((s) => s.chatId);
@@ -129,17 +196,25 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
       list.push(s);
       map.set(s.cwd, list);
     }
-    const groups = [...map].map(([cwd, list]) => ({ cwd, list, pinned: false }));
+    // 同名项目带上一级目录，手机上无需悬停也能看出区别。
+    const names = new Map<string, number>();
+    for (const cwd of map.keys()) {
+      const name = shortPath(cwd);
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    const groups = [...map].map(([cwd, list]) => {
+      const name = shortPath(cwd);
+      const parent = names.get(name) === 1 ? '' : cwd.split(/[\\/]/).filter(Boolean).at(-2);
+      return { cwd, list, pinned: false, label: parent ? parent + ' / ' + name : name };
+    });
     if (pinned.length) {
       pinned.sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0));
-      groups.unshift({ cwd: '', list: pinned, pinned: true });
+      groups.unshift({ cwd: '', list: pinned, pinned: true, label: '置顶' });
     }
     return { groups, favorites };
   }, [sessions, query, favoritesOnly, searchMessages]);
 
-  const filter = (search: string, favoritesOnly: boolean) => {
-    setState({ search, favoritesOnly });
-  };
+  const isActive = (s: SessionMeta) => sessionId === s.id || chatId === 's:' + s.id;
 
   const commitRename = (s: SessionMeta) => {
     if (editingId !== (s.recordKey || s.id) || s.conflict) return;
@@ -248,16 +323,19 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
               : '还没有历史会话。点右上角 ＋ 新建一个。'}
           </div>
         )}
-        {groups.map(({ cwd, list, pinned }) => (
+        {groups.map(({ cwd, list, pinned, label }) => (
           <section key={pinned ? 'pinned' : 'dir:' + cwd} data-pinned={pinned || undefined} className="mb-1">
-            <div className="sticky top-0 z-10 px-2 py-1.5 text-xs text-muted-foreground bg-card flex items-center justify-between gap-2">
-              {pinned
-                ? <span className="flex items-center gap-1.5 font-medium text-primary"><Pin size={13} /> 置顶</span>
-                : <span className="truncate" title={cwd}>{shortPath(cwd) || cwd || '未指定项目'}</span>}
-              <span className="text-muted-foreground/80 tabular-nums">{list.length}</span>
-            </div>
-            {list.map((s) => {
-              const active = sessionId === s.id || chatId === 's:' + s.id;
+            {pinned ? (
+              <div className="sticky top-0 z-10 px-2 py-1.5 text-xs text-muted-foreground bg-card flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium text-primary"><Pin size={13} /> {label}</span>
+                <span className="text-muted-foreground/80 tabular-nums">{list.length}</span>
+              </div>
+            ) : (
+              <ProjectButton cwd={cwd} label={label} list={list} collapsed={collapsed.has(cwd)}
+                current={collapsed.has(cwd) && list.some(isActive)} onToggle={() => toggleProject(cwd)} />
+            )}
+            {(pinned || !collapsed.has(cwd)) && list.map((s) => {
+              const active = isActive(s);
               const key = s.recordKey || s.id;
               const isEditing = editingId === key && !s.conflict;
               if (s.conflict) {
