@@ -1,5 +1,6 @@
 /* 浏览器端验证发送、重连与切换会话（构建当前源码后运行）：
  *  侧栏置顶/收藏：筛选、刷新、其他设备同步，不干扰当前会话或草稿
+ *  Markdown 导出：失败重试、预览与下载内容一致、手机抽屉和草稿保持
  *  消息搜索：翻页、过滤、响应乱序、长会话定位与手机抽屉
  *  T5 等待连接期间切换会话 → 消息不投送、原文还原
  *  T6 服务端 409 拒绝 → 原文还原到输入框、可重发
@@ -166,6 +167,9 @@ const check = (name, ok, detail = '') => {
 
     await require('./session-flags-checks')({
       evaluate, waitFor, check, click, send_, base: `http://127.0.0.1:${PORT_SRV}`, token: TOKEN,
+    });
+    await require('./export-browser-checks')({
+      evaluate, waitFor, check, send_, appendHistory, project, tmp: TMP,
     });
 
     /* fetch 打点：记录每次 /api/chat 的请求与响应，便于诊断 */
