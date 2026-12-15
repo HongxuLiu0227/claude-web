@@ -1,7 +1,7 @@
 /* 侧边栏：置顶区、按项目分组的历史会话、收藏筛选与搜索。
  * 桌面常驻，移动端用模态抽屉，只挂载一份会话列表。 */
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Pin, Plus, Search, Star, X } from 'lucide-react';
+import { ChevronRight, Folder, FolderOpen, Pin, Plus, Search, Star, X } from 'lucide-react';
 import { Dialog } from 'radix-ui';
 import { LS, setState, useStore } from '@/lib/store';
 import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib/sessions';
@@ -69,6 +69,7 @@ function ProjectButton({ cwd, label, list, collapsed, onToggle, current }: {
 }) {
   const pending = collapsed && list.some(s => s.pendingApproval);
   const running = collapsed && list.some(s => s.activeStatus);
+  const FolderIcon = collapsed ? Folder : FolderOpen;
   return (
     <button type="button" data-project-toggle={cwd} title={cwd || '未指定项目'} aria-expanded={!collapsed}
       onClick={e => {
@@ -80,10 +81,11 @@ function ProjectButton({ cwd, label, list, collapsed, onToggle, current }: {
       className={cn(
         'sticky top-0 z-10 flex w-full min-h-8 max-lg:min-h-11 items-center gap-1.5 rounded-lg bg-card px-2 text-left text-xs font-medium',
         'hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary',
-        collapsed && current ? 'text-primary' : 'text-muted-foreground',
+        collapsed && current ? 'text-primary' : 'text-foreground/90',
       )}>
-      <ChevronRight size={14} className={cn('shrink-0 motion-safe:transition-transform', !collapsed && 'rotate-90')} />
-      <span className="flex-1 truncate">{label || '未指定项目'}</span>
+      <ChevronRight size={14} className={cn('shrink-0 text-muted-foreground motion-safe:transition-transform', !collapsed && 'rotate-90')} />
+      <FolderIcon size={17} aria-hidden="true" className="shrink-0 text-primary fill-primary/15" />
+      <span className="flex-1 truncate text-sm font-semibold">{label || '未指定项目'}</span>
       {collapsed && current && <span className="sr-only">当前会话所在项目</span>}
       {pending ? <span className="shrink-0 text-amber">待审批</span> : running && (
         <span className="run-dot shrink-0" title="运行中"><span className="sr-only">运行中</span></span>
@@ -326,8 +328,8 @@ function SidebarContent({
         {groups.map(({ cwd, list, pinned, label }) => (
           <section key={pinned ? 'pinned' : 'dir:' + cwd} data-pinned={pinned || undefined} className="mb-1">
             {pinned ? (
-              <div className="sticky top-0 z-10 px-2 py-1.5 text-xs text-muted-foreground bg-card flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 font-medium text-primary"><Pin size={13} /> {label}</span>
+              <div className="sticky top-0 z-10 px-2 py-1 text-xs text-muted-foreground bg-card flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-sm font-semibold text-primary"><Pin size={15} /> {label}</span>
                 <span className="text-muted-foreground/80 tabular-nums">{list.length}</span>
               </div>
             ) : (
@@ -341,7 +343,7 @@ function SidebarContent({
               if (s.conflict) {
                 return (
                   <div key={key} className="px-3 py-2 text-xs text-muted-foreground">
-                    <div className="truncate">{s.title}</div>
+                    <div className="truncate text-[15px] leading-5">{s.title}</div>
                     <div className="text-amber">{s.conflict}，已暂停操作</div>
                   </div>
                 );
@@ -372,7 +374,7 @@ function SidebarContent({
                       aria-label="编辑会话标题"
                       data-rename
                       autoFocus
-                      className="w-full rounded bg-background/80 border border-border px-2 py-1 text-xs outline-none focus:border-primary"
+                      className="w-full rounded bg-background/80 border border-border px-2 py-1 text-[15px] leading-5 outline-none focus:border-primary"
                     />
                   </div>
                 );
@@ -390,7 +392,7 @@ function SidebarContent({
                   <button
                     type="button" title={s.title} aria-current={active || undefined}
                     onClick={() => void openSession(s)}
-                    className="flex-1 min-w-0 text-left pl-3 pr-1 py-2"
+                    className={cn('flex-1 min-w-0 text-left pr-1 py-2', pinned ? 'pl-3' : 'pl-7')}
                   >
                     <div className="flex items-center gap-1.5">
                       {s.pendingApproval ? (
@@ -398,10 +400,10 @@ function SidebarContent({
                       ) : (s.activeStatus === 'running' || s.activeStatus === 'starting') && (
                         <span className="run-dot shrink-0" title={s.activeStatus === 'starting' ? '启动中' : '生成中'} />
                       )}
-                      <span className="text-[13px] truncate">{s.title}</span>
+                      <span className="truncate text-[15px] leading-5">{s.title}</span>
                       {s.favorite && <Star size={12} aria-label="已收藏" className="shrink-0 fill-current text-amber" />}
                     </div>
-                    <div className="flex gap-1.5 items-center text-[11px] text-muted-foreground mt-0.5">
+                    <div className="flex gap-1.5 items-center text-xs text-muted-foreground mt-0.5">
                       {pinned && <span className="truncate" title={s.cwd}>{shortPath(s.cwd) || '未指定项目'} ·</span>}
                       <span className="shrink-0">{timeAgo(s.mtime)} · {s.msgs} 条</span>
                     </div>
