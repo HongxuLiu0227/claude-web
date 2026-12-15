@@ -1,4 +1,4 @@
-/* 输入区：自适应高度（上限 240px）、Enter 发送 / Shift+Enter 换行 / 中文输入法保护、
+/* 输入区：自适应高度、桌面 Enter 发送 / Shift+Enter 换行、触屏回车换行、中文输入法保护、
  * 支持粘贴截图（Cmd+V / Ctrl+V）、拖拽图片与点击选图（移动端相册友好）、
  * hint 一行提示、生成中禁用发送并显示停止按钮。
  * 草稿与待发图片均按会话存（store.drafts / draftImages），draftRevs 记录用户输入代际——
@@ -14,7 +14,7 @@ import { cn } from '@/lib/utils';
 
 const EMPTY_IMAGES: ImageAttachment[] = [];
 
-export function Composer() {
+export function Composer({ scrollSlotRef }: { scrollSlotRef: (node: HTMLDivElement | null) => void }) {
   const status = useStore((s) => s.status);
   const hint = useStore((s) => s.hint);
   const chatId = useStore((s) => s.chatId);
@@ -90,12 +90,12 @@ export function Composer() {
     });
   };
 
-  /* 草稿清空（发送成功）、失败还原或切换会话时同步输入框高度 */
+  /* 支持 field-sizing 的浏览器也能在旋转屏幕、文本重新折行时自动调整。 */
   useLayoutEffect(() => {
     const t = ref.current;
-    if (!t) return;
+    if (!t || CSS.supports('field-sizing', 'content')) return;
     t.style.height = 'auto';
-    t.style.height = Math.min(t.scrollHeight, 240) + 'px';
+    t.style.height = t.scrollHeight + 'px';
   }, [draft]);
 
   const doSend = async () => {
@@ -105,7 +105,7 @@ export function Composer() {
   };
 
   return (
-    <div className="shrink-0 px-4 pb-4 pt-2">
+    <div className="composer shrink-0 px-2.5 pb-[max(.625rem,env(safe-area-inset-bottom))] pt-2 md:px-4 md:pb-4">
       <div className="mx-auto max-w-[900px]">
         <div
           onDragOver={(e) => {
@@ -128,18 +128,18 @@ export function Composer() {
             }
           }}
           className={cn(
-            'rounded-2xl border bg-card transition-all',
+            'composer-box rounded-2xl border bg-card transition-shadow',
             dragging
               ? 'border-primary bg-primary/5 shadow-[0_0_0_2px_rgba(122,162,247,0.45)]'
               : 'border-border focus-within:shadow-[0_0_0_2px_rgba(122,162,247,0.35)]',
           )}
         >
           {images.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-4 pt-3">
+            <div className="composer-images flex gap-3 overflow-x-auto overscroll-x-contain px-4 pt-3">
               {images.map((im) => {
                 const src = imageDataUrl(im);
                 return (
-                  <div key={im.id} className="group relative h-14 w-14 shrink-0">
+                  <div key={im.id} className="relative size-12 shrink-0 md:size-14">
                     <img
                       src={src}
                       alt={im.name || '待发送图片'}
@@ -150,7 +150,7 @@ export function Composer() {
                       type="button"
                       onClick={() => removeImage(im.id)}
                       title="移除图片"
-                      className="absolute -top-1.5 -right-1.5 flex h-4.5 w-4.5 items-center justify-center rounded-full bg-popover text-muted-foreground border border-border shadow-xs hover:text-destructive hover:border-destructive/50 transition"
+                      className="absolute -top-2 -right-2 flex size-6 md:size-4.5 items-center justify-center rounded-full bg-popover text-muted-foreground border border-border shadow-xs hover:text-destructive hover:border-destructive/50 transition"
                     >
                       <X size={11} />
                     </button>
@@ -164,12 +164,9 @@ export function Composer() {
             ref={ref}
             value={draft}
             rows={1}
-            placeholder={
-              images.length
-                ? '添加说明，或直接按 Enter 发送图片…'
-                : '输入消息…（Enter 发送，Shift+Enter 换行，支持粘贴/拖拽图片）'
-            }
-            className="w-full resize-none bg-transparent px-4 pt-3 text-[14.5px] leading-6 outline-none placeholder:text-muted-foreground"
+            aria-label="消息"
+            placeholder={images.length ? '为图片添加说明…' : '输入消息…'}
+            className="block w-full min-w-0 field-sizing-content max-h-[clamp(36px,calc(var(--view-height)*.24),240px)] resize-none overflow-y-auto overscroll-contain bg-transparent px-4 pt-3 text-[14.5px] leading-6 outline-none placeholder:text-muted-foreground"
             onChange={(e) => setDraft(e.target.value)}
             onPaste={(e) => {
               const imgFiles = Array.from(e.clipboardData?.items || [])
@@ -184,7 +181,8 @@ export function Composer() {
             onCompositionStart={() => setComposing(true)}
             onCompositionEnd={() => setComposing(false)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !composing && !e.nativeEvent.isComposing) {
+              if (e.key === 'Enter' && !e.shiftKey && !composing && !e.nativeEvent.isComposing
+                && e.nativeEvent.keyCode !== 229 && !window.matchMedia('(pointer: coarse)').matches) {
                 e.preventDefault();
                 void doSend();
               }
@@ -204,16 +202,18 @@ export function Composer() {
             }}
           />
 
-          <div className="flex items-center justify-between gap-2 px-3 pb-2.5">
+          <div className="composer-actions flex items-center justify-between gap-2 px-2 pb-1 md:px-3 md:pb-2.5">
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
               title="添加图片（也支持直接 Ctrl/Cmd+V 粘贴或拖拽图片）"
-              className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-muted-foreground hover:text-foreground hover:bg-accent/60 transition-colors"
+              aria-label="添加图片"
+              className="flex items-center justify-center max-md:size-11 rounded-lg px-2 py-1.5 text-xs text-muted-foreground hover:text-foreground hover:bg-accent/60 transition-colors"
             >
-              <ImagePlus size={15} />
+              <ImagePlus size={18} />
             </button>
 
+            <div ref={scrollSlotRef} hidden={pending > 0} />
             {pending > 0 && (
               <span role="status" className="text-xs text-muted-foreground">正在处理 {pending} 张图片…</span>
             )}
@@ -222,7 +222,7 @@ export function Composer() {
                 type="button"
                 onClick={() => void stop()}
                 title="停止（interrupt，2.5 秒无响应则强制结束）"
-                className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs text-destructive border border-destructive/40 hover:bg-destructive/10 transition-colors"
+                className="flex items-center gap-1.5 max-md:min-h-11 rounded-lg px-3 py-1.5 text-xs text-destructive border border-destructive/40 hover:bg-destructive/10 transition-colors"
               >
                 <Square size={12} fill="currentColor" /> 停止
               </button>
@@ -232,14 +232,14 @@ export function Composer() {
                 onClick={() => void doSend()}
                 disabled={!canSend}
                 title="发送"
-                className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs bg-primary text-primary-foreground disabled:opacity-30 hover:brightness-110 transition"
+                className="flex items-center gap-1.5 max-md:min-h-11 rounded-xl px-3 py-1.5 text-sm md:text-xs bg-primary text-primary-foreground disabled:opacity-30 hover:brightness-110 transition"
               >
                 <ArrowUp size={13} strokeWidth={2.5} /> 发送
               </button>
             )}
           </div>
         </div>
-        <div className={cn('mt-1.5 px-1 text-xs h-4 truncate', hint.isErr ? 'text-destructive' : 'text-muted-foreground')}>
+        <div className={cn('mt-1.5 px-1 text-xs h-4 truncate max-md:empty:hidden', hint.isErr ? 'text-destructive' : 'text-muted-foreground')}>
           {hint.text}
         </div>
       </div>

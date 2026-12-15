@@ -4,6 +4,9 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  --view-height: 100dvh;
+  --view-top: 0px;
+
   /* 亮色主题 */
   --radius: 0.75rem;
   --background: #f6f7f9;
@@ -99,9 +102,55 @@
 }
 
 html,
-body,
-#root {
+body {
   height: 100%;
+}
+
+#root {
+  position: fixed;
+  inset-inline: 0;
+  top: var(--view-top);
+  height: var(--view-height, 100%);
+}
+
+[data-slot="dialog-content"] {
+  top: calc(var(--view-top) + var(--view-height) / 2);
+  max-height: calc(var(--view-height) - 1.5rem);
+  grid-template-columns: minmax(0, 1fr);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (width < 48rem) {
+  [data-slot="dialog-content"] {
+    width: calc(100% - 1.5rem);
+    padding: 1.25rem 1rem 1rem;
+  }
+}
+
+@media (pointer: coarse) {
+  input, textarea { font-size: 16px; }
+}
+
+/* 横屏软键盘打开后，让输入框和发送按钮共享一行，给消息留出空间。 */
+@container chat (height < 20rem) {
+  .return-to-bottom span { display: none; }
+  .composer { padding-block: 4px; }
+  .composer-box {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .composer-images { grid-column: 1 / -1; padding-top: 9px; }
+  .composer-images > div { width: 36px; height: 36px; }
+  .composer textarea { padding: 6px 10px; max-height: 48px; }
+  .composer-actions { padding: 2px 4px; gap: 4px; }
+  .composer-actions button { min-height: 40px; }
+}
+
+@container chat (height < 14rem) and (width > 26rem) {
+  .composer-box:has(.composer-images) { grid-template-columns: 25% minmax(0, 1fr) auto; }
+  .composer-images { grid-column: 1; padding-inline: 10px; }
 }
 
 body {
@@ -136,7 +185,7 @@ body {
 .md {
   font-size: 14.5px;
   line-height: 1.75;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .md > *:first-child { margin-top: 0; }
 .md > *:last-child { margin-bottom: 0; }

@@ -45,7 +45,9 @@ function NewChatForm({
         <Input
           value={value}
           onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') confirm(); }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) confirm();
+          }}
           placeholder="/path/to/project"
           className="font-mono text-xs bg-secondary border-border"
           autoFocus
@@ -58,13 +60,13 @@ function NewChatForm({
       </div>
 
       {recents.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap gap-1.5 max-sm:max-h-[clamp(3rem,calc(var(--view-height)-14rem),15rem)] overflow-y-auto overscroll-contain">
           {recents.map((r) => (
             <button
               key={r}
               type="button"
               onClick={() => setValue(r)}
-              className="text-[11px] font-mono px-2 py-1 rounded-md bg-secondary text-muted-foreground hover:text-foreground hover:bg-accent transition-colors max-w-full truncate"
+              className="max-sm:min-h-9 max-sm:w-full text-left text-xs font-mono px-2 py-1 rounded-md bg-secondary text-muted-foreground hover:text-foreground hover:bg-accent transition-colors max-w-full truncate"
               title={r}
             >
               {r}
@@ -73,7 +75,7 @@ function NewChatForm({
         </div>
       )}
 
-      <DialogFooter className="items-center">
+      <DialogFooter className="items-center flex-row">
         <span className="flex-1 text-xs text-destructive">{note}</span>
         <Button type="button" variant="ghost" onClick={() => setState({ newChatOpen: false })}>
           取消
@@ -100,7 +102,7 @@ export function NewChatDialog() {
         <DialogHeader>
           <DialogTitle>新建对话</DialogTitle>
           <DialogDescription className="text-muted-foreground">
-            选择 Claude 的工作目录（会话上下文以该目录为准）
+            选择这次对话使用的工作目录
           </DialogDescription>
         </DialogHeader>
 

@@ -155,8 +155,13 @@ export function startNewChat(cwdRaw: string) {
   const list = [cwd, ...LS.get<string[]>('recentCwds', []).filter((c) => c !== cwd)].slice(0, 12);
   LS.set('recentCwds', list);
   closeChatSSE();
+  const chatId = 'n:' + Math.random().toString(36).slice(2, 10);
+  const st = getState();
+  // 欢迎页允许先写后选目录，只转移无会话的草稿，仍由用户主动发送。
+  const welcomeDraft = !st.chatId && st.drafts[''];
   setState({
-    chatId: 'n:' + Math.random().toString(36).slice(2, 10),
+    chatId,
+    ...(welcomeDraft && { drafts: { ...st.drafts, '': '', [chatId]: welcomeDraft } }),
     cwd,
     sessionId: null,
     recordKey: undefined,
@@ -171,6 +176,7 @@ export function startNewChat(cwdRaw: string) {
     messages: [],
     histSig: '',
     newChatOpen: false,
+    sidebarOpen: false,
     hint: { text: '', isErr: false },
   });
   persist();
