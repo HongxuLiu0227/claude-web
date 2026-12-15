@@ -3,6 +3,7 @@
  *   GET  /api/bootstrap         启动信息（claude 路径/版本/默认 cwd）
  *   GET  /api/sessions          历史会话列表
  *   GET  /api/session?id=       单个会话回放
+ *   POST /api/session/flags     设置置顶或收藏 {id,recordKey,pinned?,favorite?}
  *   WS   /api/events            单个 chat 的事件流（WebSocket）
  *   WS   /api/sessions/events   全局列表变化通知（WebSocket）
  *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?,requestId?,deliveryEpoch?}
@@ -23,6 +24,7 @@ const {
   REMOTE_CAP, ALLOW_REMOTE_BYPASS,
 } = require('./config');
 const { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
+const { loadSessionFlags, setSessionFlags } = require('./session-flags');
 const {
   CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
@@ -161,6 +163,8 @@ app.get('/api/bootstrap', async (req, res) => {
 
 /* --- 会话列表 --- */
 app.get('/api/sessions', (req, res) => {
+  let flags = {};
+  try { flags = loadSessionFlags(); } catch { /* 标记损坏时仍可打开历史会话，写入时明确报错 */ }
   const activeBySession = new Map();
   for (const chat of chats.values()) {
     if (chat.status !== 'running' && chat.status !== 'starting') continue;
@@ -168,8 +172,13 @@ app.get('/api/sessions', (req, res) => {
     if (chat.id.startsWith('s:')) activeBySession.set(chat.id.slice(2), chat.status);
   }
   const sessions = scanSessions().map((s) => {
-    const activeStatus = activeBySession.get(s.id);
-    return activeStatus ? { ...s, activeStatus } : s;
+    const marks = !s.conflict && flags[s.recordKey];
+    if (marks) {
+      s.pinnedAt = marks.pinnedAt;
+      s.favorite = marks.favorite;
+    }
+    if (activeBySession.has(s.id)) s.activeStatus = activeBySession.get(s.id);
+    return s;
   });
   res.json({ sessions, claudeHome: CLAUDE_HOME });
 });
@@ -194,7 +203,30 @@ app.post('/api/session/rename', (req, res) => {
   res.json({ ok: true, ...r });
 });
 
-/* --- 删除历史会话（先终止关联活跃子进程，再删 .jsonl 与自定义标题） --- */
+app.post('/api/session/flags', (req, res) => {
+  const { id, recordKey, pinned, favorite } = req.body || {};
+  if (typeof id !== 'string' || typeof recordKey !== 'string' || !recordKey
+      || (pinned === undefined && favorite === undefined)
+      || (pinned !== undefined && typeof pinned !== 'boolean')
+      || (favorite !== undefined && typeof favorite !== 'boolean')) {
+    return res.status(400).json({ error: '请提供会话标识和布尔值类型的置顶或收藏状态' });
+  }
+  const target = resolveTranscript(id, recordKey);
+  if (target.error) return res.status(target.status).json({ error: target.error });
+  let flags;
+  try {
+    flags = setSessionFlags(target.recordKey, { pinned, favorite });
+  } catch {
+    return res.status(500).json({ error: '无法保存会话标记，请检查 ~/.claude-web/session-flags.json 的格式和读写权限' });
+  }
+  if (flags.changed) {
+    broadcastSessionsChanged({ listOnly: true });
+    audit('session-flags', { ip: clientIp(req), sessionId: id, pinned: !!flags.pinnedAt, favorite: flags.favorite });
+  }
+  res.json({ ok: true, id, recordKey, pinnedAt: flags.pinnedAt, favorite: flags.favorite });
+});
+
+/* --- 删除历史会话（先终止关联活跃子进程，再删 .jsonl、标题和标记） --- */
 app.post('/api/session/delete', async (req, res) => {
   const id = String((req.body || {}).id || '');
   const target = resolveTranscript(id, req.body?.recordKey);
@@ -206,6 +238,12 @@ app.post('/api/session/delete', async (req, res) => {
   const current = resolveTranscript(id, target.recordKey);
   if (current.error) return res.status(current.status).json({ error: current.error });
   if (!deleteSessionFile(current)) return res.status(500).json({ error: '未能删除会话记录' });
+  try {
+    setSessionFlags(current.recordKey, { pinned: false, favorite: false });
+  } catch {
+    // 转录已经删除。损坏的标记文件留给用户处理，残余标记不会被新文件继承。
+    console.warn('[claude-web] 未能清理会话标记，请检查 ~/.claude-web/session-flags.json');
+  }
   if (chat) {
     for (const ws of chat.clients) { try { ws.close(1000, 'session-deleted'); } catch { /* ignore */ } }
     forgetChat(chat);
