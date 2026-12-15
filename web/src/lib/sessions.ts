@@ -1,6 +1,6 @@
 /* 会话列表 / 历史会话打开与增量刷新 / 持久化。对应旧 app.js 的会话列表分区。 */
-import { api } from './api';
-import { getState, LS, nextKey, setState } from './store';
+import { api, ApiError } from './api';
+import { getState, LS, nextKey, setState, settingsKey } from './store';
 import type { MessageHit, Msg, SessionMeta } from './types';
 import { closeChatSSE, connectChatSSE } from './stream';
 
@@ -14,6 +14,7 @@ export function persist() {
     chatId: s.chatId,
     cwd: s.cwd,
     sessionId: s.sessionId,
+    pendingApproval: s.approvals.length > 0 || undefined,
     recordKey: s.recordKey,
     mode: s.mode,
     model: s.settings.model,
@@ -98,7 +99,7 @@ function matchesHit(item: Omit<Msg, 'key'> | undefined, hit: MessageHit) {
 }
 
 // 搜索结果和普通会话共用打开序号，较早的异步请求不能把页面切回旧结果。
-type SessionRef = { id: string; cwd?: string; recordKey?: string };
+type SessionRef = { id: string; cwd?: string; recordKey?: string; pendingChatId?: string };
 export async function openSession(s: SessionRef | MessageHit, signal?: AbortSignal) {
   const hit = 'match' in s ? s : undefined;
   const st = getState();
@@ -132,6 +133,7 @@ export async function openSession(s: SessionRef | MessageHit, signal?: AbortSign
     }
     const messages = assignKeys(items);
     closeChatSSE();
+    const { boot, settings } = getState();
     setState({
       chatId: 's:' + s.id,
       sessionId: s.id,
@@ -144,6 +146,7 @@ export async function openSession(s: SessionRef | MessageHit, signal?: AbortSign
       status: 'idle',
       procAlive: false,
       runningInfo: null,
+      ...(settingsKey(boot) === 'remoteSettings' && { mode: settings.defPerm }),
       modeUserSet: false, // 切换会话：跟随该会话进程的实际配置（下次 state 广播同步）
       messages,
       searchTarget: hit ? { key: messages[hit.index].key, match: hit.match, jump: seq } : undefined,
@@ -157,6 +160,13 @@ export async function openSession(s: SessionRef | MessageHit, signal?: AbortSign
   } catch (e) {
     if (seq !== openSeq || signal?.aborted) return;
     if (hit) return (e as Error).message;
+    // 刷新时，首轮审批可能早于首次转录落盘。仅按原临时编号订阅，等后台重新确认身份和请求。
+    if (e instanceof ApiError && e.status === 404 && !s.recordKey && 'pendingChatId' in s
+      && s.pendingChatId?.startsWith('n:') && !getState().chatId) {
+      setState({ chatId: s.pendingChatId, cwd: s.cwd || '' });
+      void connectChatSSE();
+      return;
+    }
     setHint('读取会话失败（记录可能已被清理）：' + (e as Error).message, true);
   }
 }

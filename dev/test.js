@@ -98,6 +98,7 @@ function openChatStream(chatId, base = BASE, pageId = '') {
     notices: [],
     userMessages: [],
     states: [],
+    approvalFrames: [],  // 与 states 一一对应，保留控制请求出现、撤销以及重连时的快照
     perms: [],        // state 帧里的 permissionMode（首帧与后续一致性的断言依据）
     procAlives: [],
     errors: [],
@@ -111,8 +112,12 @@ function openChatStream(chatId, base = BASE, pageId = '') {
   ws.onmessage = (ev) => {
     let m;
     try { m = JSON.parse(String(ev.data)); } catch { return; }
-    if (m.k === 'state') { seen.states.push(m.status); seen.perms.push(m.permissionMode); seen.procAlives.push(m.procAlive); }
-    else if (m.k === 'error') seen.errors.push(m.text);
+    if (m.k === 'state') {
+      seen.states.push(m.status);
+      seen.approvalFrames.push(m.approvals);
+      seen.perms.push(m.permissionMode);
+      seen.procAlives.push(m.procAlive);
+    } else if (m.k === 'error') seen.errors.push(m.text);
     else if (m.k === 'exit') seen.exits.push(m);
     else if (m.k === 'notice') seen.notices.push(m.text);
     else if (m.k === 'user-message') seen.userMessages.push(m.blocks);
@@ -262,12 +267,13 @@ async function main() {
   /* 模拟始终未收到 exit 的清理超时，真实进程无法稳定制造这个时序。 */
   {
     const timers = [];
+    const fromServer = require('node:module').createRequire(path.join(ROOT, 'server/claude.js'));
     const ctx = {
       module: { exports: {} }, process, console,
       require: (name) => {
         if (name === './config') return { argv: { claude: 'mock' } };
         if (name === './channel') return { sseSend() {}, broadcastSessionsChanged() {} };
-        return require(name);
+        return fromServer(name);
       },
       setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; },
       clearTimeout(timer) { timer.cancelled = true; },
@@ -584,7 +590,13 @@ async function main() {
       sAct.close();
     }
 
-    /* ---- 远程加固：隧道模式下「全自动」降级 ---- */
+    const checkApprovals = (base) => require('./approval-checks')({
+      base, remote: base !== BASE, TOKEN, FAKE_CLAUDE_HOME, AUDIT_LOG,
+      check, get, openChatStream, postChat, waitFor, argvHas, readMockLog,
+    });
+    await checkApprovals(BASE);
+
+    /* ---- 远程加固：默认人工审批，兼容旧客户端选择「全自动」 ---- */
     {
       const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-cap-'));
       fs.mkdirSync(path.join(tmp3, 'claude-home', 'projects'), { recursive: true });
@@ -603,24 +615,34 @@ async function main() {
 
       const boot3 = await (await fetch(`${base3}/api/bootstrap`, { headers: { Authorization: 'Bearer ' + TOKEN } })).json();
       check('远程模式 bootstrap 标记 remoteCap=true', boot3.remoteCap === true);
+      check('远程模式可选人工审批且不提供全自动',
+        boot3.permissionModes.includes('manual') && !boot3.permissionModes.includes('bypassPermissions'));
       const pick3 = await fetch(`${base3}/api/pick-folder`, { method: 'POST', headers: { Authorization: 'Bearer ' + TOKEN } });
       check('远程模式禁用本机 pick-folder（403）', pick3.status === 403, `HTTP ${pick3.status}`);
 
       const c9 = 'cap-' + Date.now();
       const s9 = openChatStream(c9, base3);
+      await waitFor(() => s9.states.length, 5000, '远程会话连接');
+      await postChat(c9, 'CAP0', {}, base3);
+      await waitFor(() => s9.results >= 1, 15000, '远程新建默认权限');
+      check('远程新会话不传权限时默认为人工审批',
+        argvHas(s9.inits[0]?.argv || [], '--permission-mode', 'manual') && s9.perms.at(-1) === 'manual');
       await postChat(c9, 'CAP1', { permissionMode: 'bypassPermissions' }, base3);
-      await waitFor(() => s9.results >= 1, 15000, '降级场景完成');
-      const argv1 = s9.inits[0] ? s9.inits[0].argv : [];
-      check('远程模式「全自动」降级为「自动改文件」', argvHas(argv1, '--permission-mode', 'acceptEdits'), argv1.join(' '));
+      await waitFor(() => s9.results >= 2, 15000, '降级场景完成');
+      const argv1 = s9.inits.at(-1)?.argv || [];
+      check('远程模式「全自动」降级为「人工审批」', argvHas(argv1, '--permission-mode', 'manual')
+        && argvHas(argv1, '--permission-prompt-tool', 'stdio'), argv1.join(' '));
       check('降级有明确提示', s9.notices.some((n) => n.includes('降级')), s9.notices.join(' | '));
 
       // extraArgs 注入逃逸尝试：降级模式下必须被整体忽略
       await postChat(c9, 'CAP2', { permissionMode: 'acceptEdits', extraArgs: '--mock-marker-xyz --dangerously-skip-permissions' }, base3);
-      await waitFor(() => s9.results >= 2, 15000, 'CAP2 完成');
+      await waitFor(() => s9.results >= 3, 15000, 'CAP2 完成');
       const argv2 = s9.inits[s9.inits.length - 1].argv;
+      check('明确选择「自动改文件」仍然生效', argvHas(argv2, '--permission-mode', 'acceptEdits'));
       check('降级模式 extraArgs 被整体忽略', !argv2.includes('--mock-marker-xyz') && !argv2.includes('--dangerously-skip-permissions'), argv2.join(' '));
       check('extraArgs 被忽略有明确提示', s9.notices.some((n) => n.includes('忽略')), s9.notices.join(' | '));
       s9.close();
+      await checkApprovals(base3);
       srv3.kill();
       await waitFor(() => !pidAlive(srv3.pid), 8000, 'srv3 退出');
       fs.rmSync(tmp3, { recursive: true, force: true });

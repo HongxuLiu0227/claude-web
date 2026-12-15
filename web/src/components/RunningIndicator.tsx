@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { useStore } from '@/lib/store';
 
 export function RunningIndicator() {
-  const info = useStore((s) => s.runningInfo);
+  const info = useStore((s) => s.approvals.length ? null : s.runningInfo);
   const startedAt = info?.startedAt ?? null;
   const [now, setNow] = useState<number | null>(null);
 

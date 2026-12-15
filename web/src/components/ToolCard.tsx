@@ -6,6 +6,7 @@ import { createTwoFilesPatch } from 'diff';
 import { parseDiff, Diff, Hunk } from 'react-diff-view';
 import 'react-diff-view/style/index.css';
 import type { Block } from '@/lib/types';
+import { useStore } from '@/lib/store';
 import { cn } from '@/lib/utils';
 
 type ToolBlock = Extract<Block, { type: 'tool_use' }>;
@@ -109,11 +110,12 @@ function DiffView({ patch, fallback }: { patch: Patch; fallback: ReactNode }) {
 export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolean }) {
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const waiting = useStore(s => !!block.id && s.approvals.some(a => a.toolUseId === block.id));
 
   const hasResult = block.result !== undefined;
-  const state = block.isError ? 'err' : hasResult ? 'done' : pending ? 'running' : 'done';
+  const state = block.isError ? 'err' : hasResult ? 'done' : waiting ? 'waiting' : pending ? 'running' : 'done';
   const stateLabel =
-    state === 'err' ? '✕ 失败' : state === 'done' ? '✓ 完成' : '执行中…';
+    state === 'err' ? '✕ 失败' : state === 'done' ? '✓ 完成' : state === 'waiting' ? '等待审批' : '执行中…';
 
   const patches = typeof block.input === 'object' && block.input !== null
     ? buildPatches(block.name, block.input)
@@ -137,7 +139,7 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
         className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-accent/50 transition-colors"
       >
         <span className={cn('text-muted-foreground transition-transform', open && 'rotate-90')}>▸</span>
-        <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-primary/15 text-primary">
+        <span className="max-w-[45%] truncate font-mono text-xs px-1.5 py-0.5 rounded bg-primary/15 text-primary">
           {block.name || 'tool'}
         </span>
         <span className="flex-1 truncate text-muted-foreground text-xs">
@@ -146,6 +148,7 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
         <span className={cn(
           'text-xs shrink-0',
           state === 'done' && 'text-green',
+          state === 'waiting' && 'text-amber',
           state === 'err' && 'text-destructive',
           state === 'running' && 'text-muted-foreground animate-pulse',
         )}>

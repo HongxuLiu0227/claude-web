@@ -19,13 +19,13 @@ const STATUS_TEXT: Record<string, string> = {
 
 const MODE_LABEL: Record<string, string> = {
   bypassPermissions: '全自动',
+  manual: '人工审批',
   acceptEdits: '自动改文件',
   default: '默认（受限）',
   plan: '只读规划',
 };
 
-/* 常量放组件外：zustand selector 必须返回稳定引用，否则每次渲染产生新数组会死循环 */
-const DEFAULT_PERMS = ['bypassPermissions', 'acceptEdits', 'default', 'plan'];
+const DEFAULT_PERMS = Object.keys(MODE_LABEL);
 
 function resolveContextWindow(modelId: string, specifiedModel: string, tokens: number, reported: number): number {
   if (reported > 0 && reported >= tokens) return reported;
@@ -47,14 +47,16 @@ export function TopBar() {
   const modelId = useStore((s) => s.modelId);
   const specifiedModel = useStore((s) => s.settings.model);
   const status = useStore((s) => s.status);
+  const waiting = useStore((s) => !!s.approvals.length);
   const procAlive = useStore((s) => s.procAlive);
   const cost = useStore((s) => s.cost);
   const contextTokens = useStore((s) => s.contextTokens);
   const contextWindow = useStore((s) => s.contextWindow);
   const mode = useStore((s) => s.mode);
   const theme = useStore((s) => s.theme);
-  const permModes = useStore((s) => s.boot?.permissionModes ?? DEFAULT_PERMS);
-  const cookieAuth = useStore((s) => !!s.boot?.cookieAuth);
+  const boot = useStore((s) => s.boot);
+  const permModes = boot?.permissionModes ?? DEFAULT_PERMS;
+  const cookieAuth = boot?.cookieAuth;
 
   const logout = async () => {
     setState({ loginRequired: true });
@@ -115,10 +117,11 @@ export function TopBar() {
         <span className={cn(
           'text-xs px-2 py-1 rounded-full border',
           status === 'idle' && 'text-green border-green/30',
-          busy && 'text-primary border-primary/30 animate-pulse',
+          busy && !waiting && 'text-primary border-primary/30 animate-pulse',
+          waiting && 'text-amber border-amber/40 bg-amber/10',
           status === 'error' && 'text-destructive border-destructive/30',
         )}>
-          {STATUS_TEXT[status] || '空闲'}
+          {waiting ? '等待审批' : STATUS_TEXT[status] || '空闲'}
         </span>
         <span className="hidden lg:inline text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
           ${(cost || 0).toFixed(4)}
@@ -140,6 +143,7 @@ export function TopBar() {
         )}
 
         <Select
+          disabled={!boot}
           value={mode}
           onValueChange={(v) => {
             // modeUserSet：用户显式选择后，state 广播不再覆盖（广播的是进程实际配置）

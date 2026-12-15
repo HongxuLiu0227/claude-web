@@ -1,4 +1,4 @@
-/* 单个 chat 的 SSE 事件流 + 流式块组装。移植自旧 app.js 的流式渲染分区。
+/* 单个 chat 的 WebSocket 事件流 + 流式块组装。移植自旧 app.js 的流式渲染分区。
  * 要点：
  *  - text 块 done=false 期间按纯文本渲染（便宜），stop 时才 markdown 重渲染
  *  - assistant 完整快照（absorb）与流式 delta 并存：按「相同或前缀」合并复用，防止重复
@@ -45,6 +45,7 @@ function cancelScheduledPush() {
 }
 
 export function closeChatSSE(keepTurn = false) {
+  if (getState().approvals.length) setState({ approvals: [] });
   if (es) {
     try { es.close(); } catch { /* ignore */ }
     es = null;
@@ -322,7 +323,7 @@ function finishTurn(res: Record<string, unknown> | null) {
   } else {
     cancelScheduledPush();
   }
-  setState({ runningInfo: null, status: 'idle' });
+  setState({ runningInfo: null, status: 'idle', approvals: [] });
   if (res) {
     if (typeof res.total_cost_usd === 'number') setState({ cost: res.total_cost_usd });
     if (typeof res.session_id === 'string') rememberSession(res.session_id);
@@ -381,10 +382,10 @@ function handleEvent(d: Record<string, unknown>) {
 }
 
 /* ---- 事件通道（WebSocket） ---- */
-export function connectChatSSE(): Promise<void> {
+export function connectChatSSE(force = false): Promise<void> {
   return new Promise((resolve) => {
     const st = getState();
-    if (es && esChatId === st.chatId && es.readyState <= 1) return resolve();
+    if (!force && es && esChatId === st.chatId && es.readyState <= 1) return resolve();
 
     const reconnecting = esChatId === st.chatId && esChatId !== '';
     let recoverWhenIdle = reconnecting;
@@ -420,8 +421,13 @@ export function connectChatSSE(): Promise<void> {
           firstState = false;
           // 可能错过 result。先封口旧的流式块，再用转录恢复整轮内容。
           if (recoverWhenIdle && !busy && (turn || getState().runningInfo)) finishTurn(null);
+          const cwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : getState().cwd;
+          const approvals = busy && Array.isArray(msg.approvals)
+            ? msg.approvals.map(item => ({ ...item, cwd })) : [];
+          const pendingChanged = !!approvals.length !== !!getState().approvals.length;
           setState({
             status: (msg.status as 'idle') || 'idle',
+            approvals,
             procAlive: typeof msg.procAlive === 'boolean' ? msg.procAlive : getState().procAlive,
             cost: typeof msg.cost === 'number' ? msg.cost : getState().cost,
             // null 表示尚无运行进程，保留本地默认值；用户显式选择过的模式也不覆盖，
@@ -432,6 +438,7 @@ export function connectChatSSE(): Promise<void> {
             modelId: (msg.model as string) || getState().modelId,
             contextWindow: msg.model && msg.model !== getState().modelId ? 0 : getState().contextWindow,
           });
+          if (pendingChanged) persist();
           if (recoverWhenIdle && !busy) {
             recoverWhenIdle = false;
             void reloadOpenSession(true);
@@ -463,6 +470,7 @@ export function connectChatSSE(): Promise<void> {
           break;
         case 'exit':
           if (turn) finishTurn(null);
+          else setState({ approvals: [] });
           break;
         default:
           break;
@@ -471,6 +479,7 @@ export function connectChatSSE(): Promise<void> {
 
     source.onerror = () => { /* close 紧随其后，统一在那里处理 */ };
     source.onclose = (ev) => {
+      if (es === source) setState({ approvals: [] });
       if (es === source && ev.reason === 'session-deleted') {
         const id = getState().sessionId;
         if (id) clearDeletedSession(id);
@@ -486,6 +495,33 @@ export function connectChatSSE(): Promise<void> {
 
     setTimeout(settle, 2500);
   });
+}
+
+/* 审批只作用于当前连接里的一个请求。HTTP 的成功不能代表工具已经执行。
+ * 若响应晚于换页，不得刷新别的会话。只重取快照，不自动重发用户的决定。 */
+export async function decideApproval(chatId: string, approvalId: string, decision: 'allow' | 'deny') {
+  const source = es;
+  const pendingHere = () => es === source && esChatId === chatId && getState().chatId === chatId
+    && getState().approvals.some(a => a.id === approvalId);
+  if (!pendingHere() || source?.readyState !== WebSocket.OPEN || getState().loginRequired) {
+    throw new Error('连接已变化，请等待同步后再确认。');
+  }
+  try {
+    await api('/api/approval', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId, approvalId, decision }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 409)) throw e;
+    if (pendingHere()) void connectChatSSE(true);
+    return;
+  }
+  // 正常情况下服务端在应答前已广播新状态。若事件流无响应，重连确认最新状态。
+  if (pendingHere()) setTimeout(() => {
+    if (pendingHere() && !getState().loginRequired) void connectChatSSE(true);
+  }, 3000);
 }
 
 /* ---- 发送 / 停止 ---- */
@@ -527,6 +563,10 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
   if (!chatId || !cwd) { setState({ newChatOpen: true }); return; }
   if (!st.boot?.deliveryEpoch) {
     setHint(st.boot ? '服务端版本较旧，请更新并重启服务后刷新页面。' : '尚未取得服务端启动信息，请稍后重试。', true);
+    return;
+  }
+  if (st.mode === 'manual' && !st.boot.permissionModes.includes('manual')) {
+    setHint('当前服务端不支持人工审批，请更新服务端或重新选择权限模式。', true);
     return;
   }
 

@@ -32,7 +32,7 @@ const HOST = String(argv.host || process.env.HOST || '127.0.0.1');
 /** 空闲多少分钟后挂起 claude 子进程（下次发消息用 --resume 无痕接回）；0 = 不挂起 */
 const IDLE_TIMEOUT_MIN = argv['idle-timeout'] !== undefined ? Number(argv['idle-timeout']) : 15;
 
-const PERMISSION_MODES = ['bypassPermissions', 'acceptEdits', 'default', 'plan'];
+const PERMISSION_MODES = ['manual', 'bypassPermissions', 'acceptEdits', 'default', 'plan'];
 
 /** 访问令牌：--token 参数 > CLAUDE_WEB_TOKEN 环境变量 > 启动时随机生成 */
 const TOKEN = String(argv.token || process.env.CLAUDE_WEB_TOKEN || crypto.randomBytes(24).toString('base64url'));

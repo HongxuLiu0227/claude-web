@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { api, initToken } from '@/lib/api';
 import { initTheme } from '@/lib/theme';
-import { LS, setState, useStore } from '@/lib/store';
+import { applyBoot, LS, setState, useStore } from '@/lib/store';
 import type { BootInfo } from '@/lib/types';
 import { loadSessions, openSession, setHint } from '@/lib/sessions';
 import { closeChatSSE, connectChatSSE, send } from '@/lib/stream';
@@ -11,6 +11,7 @@ import { connectGlobalEvents } from '@/lib/globalevents';
 import { Sidebar } from '@/components/Sidebar';
 import { TopBar } from '@/components/TopBar';
 import { ChatView } from '@/components/ChatView';
+import { ApprovalPanel } from '@/components/ApprovalPanel';
 import { Composer } from '@/components/Composer';
 import { NewChatDialog } from '@/components/NewChatDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
@@ -24,7 +25,7 @@ function boot() {
 
   api<BootInfo>('/api/bootstrap')
     .then((b) => {
-      setState({ boot: b });
+      applyBoot(b);
       if (!b.claudeVersion) {
         setHint('找不到可用的 claude 命令，在终端运行 `node server/index.js --doctor` 查看诊断', true);
       }
@@ -34,14 +35,18 @@ function boot() {
   /* 恢复上次的会话状态 */
   const saved = LS.get<{
     chatId: string; cwd: string; sessionId: string | null; recordKey?: string;
-    mode: string; model: string; extra: string;
+    mode: string; model: string; extra: string; pendingApproval?: boolean;
   } | null>('current', null);
   if (saved && saved.chatId) {
     setState({ mode: saved.mode || getDefaultPerm() });
     if (saved.sessionId) {
-      void openSession({ id: saved.sessionId, cwd: saved.cwd, recordKey: saved.recordKey });
+      void openSession({
+        id: saved.sessionId, cwd: saved.cwd, recordKey: saved.recordKey,
+        pendingChatId: saved.pendingApproval ? saved.chatId : undefined,
+      });
     } else {
       setState({ chatId: saved.chatId, cwd: saved.cwd });
+      if (saved.pendingApproval) void connectChatSSE();
     }
   }
 
@@ -108,6 +113,7 @@ function AppContent() {
         <div className="flex-1 min-h-0">
           <ChatView scrollSlot={scrollSlot} />
         </div>
+        <ApprovalPanel />
         <Composer scrollSlotRef={setScrollSlot} />
       </main>
       <NewChatDialog />

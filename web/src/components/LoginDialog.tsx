@@ -1,7 +1,7 @@
 /* 初次登录重新初始化页面，使用中登录过期则保留画面和待发图文。 */
 import { useState } from 'react';
 import { api, clearToken } from '@/lib/api';
-import { getState, setState, useStore } from '@/lib/store';
+import { applyBoot, getState, setState, useStore } from '@/lib/store';
 import { loadSessions } from '@/lib/sessions';
 import { connectChatSSE } from '@/lib/stream';
 import type { BootInfo } from '@/lib/types';
@@ -35,9 +35,10 @@ export function LoginDialog() {
           return;
         }
         const boot = await api<BootInfo>('/api/bootstrap');
-        setState({ boot, loginRequired: false });
+        applyBoot(boot);
+        setState({ loginRequired: false });
         void loadSessions();
-        if (getState().chatId) void connectChatSSE();
+        if (getState().chatId) void connectChatSSE(true);
         return;
       }
       const j = (await res.json().catch(() => ({}))) as { error?: string };

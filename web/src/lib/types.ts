@@ -28,6 +28,7 @@ export interface SessionMeta {
   msgs: number;
   model: string | null;
   activeStatus?: 'running' | 'starting';
+  pendingApproval?: boolean;
 }
 
 export interface MessageHit {
@@ -44,6 +45,16 @@ export interface MessageHit {
 }
 
 export type Status = 'idle' | 'starting' | 'running' | 'error';
+
+/** 只用于展示。提交决定时仅发审批编号，实际工具参数由服务端保管。 */
+export interface Approval {
+  id: string;
+  cwd: string; // 与请求同一帧的进程工作目录
+  toolName: string;
+  toolUseId?: string;
+  description?: string;
+  input: Record<string, unknown>;
+}
 
 export type AllowedImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 
