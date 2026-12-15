@@ -1,6 +1,6 @@
 /* 应用骨架 + boot 逻辑：
  * 令牌初始化 → bootstrap → 恢复上次会话（LS cw.current）→ 会话列表 → 全局事件订阅 */
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { api, initToken } from '@/lib/api';
 import { initTheme } from '@/lib/theme';
 import { LS, setState, useStore } from '@/lib/store';
@@ -48,7 +48,7 @@ function boot() {
   void loadSessions();
   const globalEvents = connectGlobalEvents();
 
-  /* 兜底轮询：SSE 推送之外，可见时每 60s 刷一次列表 */
+  /* 兜底轮询：WebSocket 推送之外，可见时每 60s 刷一次列表 */
   const poll = setInterval(() => {
     if (document.visibilityState === 'visible') void loadSessions();
   }, 60000);
@@ -70,18 +70,41 @@ function getDefaultPerm() {
 /* 调试/自动化测试钩子（纯本机工具，页面本来就只服务 127.0.0.1） */
 (window as unknown as Record<string, unknown>).__cw = { useStore, send, reconnect: connectChatSSE };
 
+// 软键盘可能只缩小可见区域，或把它向下平移。变量放在 html 上供弹窗 Portal 共用。
+function trackViewport() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const style = document.documentElement.style;
+  const sync = () => {
+    if (Math.abs(viewport.scale - 1) > 0.01 || !viewport.height) return;
+    style.setProperty('--view-height', viewport.height + 'px');
+    style.setProperty('--view-top', viewport.offsetTop + 'px');
+  };
+  sync();
+  viewport.addEventListener('resize', sync);
+  viewport.addEventListener('scroll', sync);
+  return () => {
+    viewport.removeEventListener('resize', sync);
+    viewport.removeEventListener('scroll', sync);
+    style.removeProperty('--view-height');
+    style.removeProperty('--view-top');
+  };
+}
+
 function AppContent() {
+  const [scrollSlot, setScrollSlot] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(trackViewport, []);
   useEffect(boot, []);
 
   return (
     <div className="h-full flex text-foreground bg-background">
       <Sidebar />
-      <main className="flex-1 min-w-0 flex flex-col">
+      <main className="flex-1 min-w-0 flex flex-col [container:chat/size]">
         <TopBar />
         <div className="flex-1 min-h-0">
-          <ChatView />
+          <ChatView scrollSlot={scrollSlot} />
         </div>
-        <Composer />
+        <Composer scrollSlotRef={setScrollSlot} />
       </main>
       <NewChatDialog />
       <SettingsDialog />

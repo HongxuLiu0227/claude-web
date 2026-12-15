@@ -287,6 +287,8 @@ server.on('upgrade', (req, socket, head) => {
   assert.equal(uncaught.length, 0);
   console.log('✅ 顶栏上下文水位（200k/[1m]/高水位预警）与侧边栏重命名/两步删除交互均正常');
 
+  await require('./mobile-checks')({ cdp, evaluate, waitFor, sent, png1x1 });
+
   // 模拟已登录、已有进程和上下文用量的手机视图，检查按钮实际命中区域，排除被隐藏的桌面版副本。
   await evaluate(`window.__cw.useStore.setState(s => ({
     boot: { ...s.boot, cookieAuth: true }, cwd: '/tmp/work', procAlive: true,

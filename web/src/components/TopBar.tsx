@@ -91,7 +91,7 @@ export function TopBar() {
     <header className="shrink-0 h-14 flex items-center gap-1 px-2 lg:gap-3 lg:px-4 border-b border-border bg-card/60 backdrop-blur">
       <button
         type="button"
-        className="md:hidden size-10 inline-flex items-center justify-center text-muted-foreground hover:text-foreground"
+        className="lg:hidden size-10 inline-flex items-center justify-center text-muted-foreground hover:text-foreground"
         onClick={() => setState({ sidebarOpen: true })}
         title="会话列表"
       >

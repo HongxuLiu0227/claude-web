@@ -26,7 +26,7 @@ const BlockView = memo(function BlockView({
         src={src}
         alt="图片"
         onClick={() => setState({ previewImage: src })}
-        className="my-1.5 max-h-60 max-w-xs rounded-lg border border-border/60 object-cover cursor-zoom-in hover:brightness-105 transition"
+        className="my-1.5 max-h-60 max-w-[min(100%,20rem)] rounded-lg border border-border/60 object-cover cursor-zoom-in hover:brightness-105 transition"
       />
     );
   }
@@ -34,7 +34,7 @@ const BlockView = memo(function BlockView({
    * 历史会话的块没有 done 字段（undefined），视为已完成，直接 markdown——
    * 不能用 !done 判断，否则历史会被误判为流式而显示源码。 */
   if (block.done === false) {
-    return <div className="whitespace-pre-wrap text-[14.5px] leading-[1.75]">{block.text}</div>;
+    return <div className="whitespace-pre-wrap wrap-anywhere text-[14.5px] leading-[1.75]">{block.text}</div>;
   }
   return <Markdown text={block.text} />;
 });
@@ -42,7 +42,7 @@ const BlockView = memo(function BlockView({
 export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; live: boolean }) {
   if (msg.role === 'system') {
     return (
-      <div className={cn('mx-auto max-w-[900px] px-6 py-1 text-center text-xs', msg.isError ? 'text-destructive' : 'text-muted-foreground')}>
+      <div className={cn('mx-auto max-w-[900px] px-4 md:px-6 py-1 text-center text-xs wrap-anywhere', msg.isError ? 'text-destructive' : 'text-muted-foreground')}>
         {msg.text}
       </div>
     );
@@ -56,7 +56,7 @@ export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; 
       .filter(Boolean)
       .join('\n\n');
     return (
-      <div className="mx-auto max-w-[900px] px-6 py-2 flex justify-end">
+      <div className="mx-auto max-w-[900px] px-4 md:px-6 py-2 flex justify-end">
         <div className={cn(
           'max-w-[85%] rounded-[14px_14px_4px_14px] px-4 py-2.5 bg-gradient-to-br from-primary/25 to-primary/10 border',
           msg.failed ? 'border-destructive/50' : 'border-primary/20',
@@ -74,7 +74,7 @@ export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; 
                     src={src}
                     alt={`图片 ${idx + 1}`}
                     onClick={() => setState({ previewImage: src })}
-                    className="max-h-52 max-w-[240px] rounded-lg border border-border/60 object-cover cursor-zoom-in hover:brightness-105 transition"
+                    className="max-h-52 max-w-[min(100%,240px)] rounded-lg border border-border/60 object-cover cursor-zoom-in hover:brightness-105 transition"
                   />
                 );
               })}
@@ -87,7 +87,7 @@ export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; 
   }
 
   return (
-    <div className="mx-auto max-w-[900px] px-6 py-2">
+    <div className="mx-auto max-w-[900px] px-4 md:px-6 py-2">
       {live && <RunningIndicator />}
       {(msg.blocks || []).map((b, i) => (
         <BlockView key={i} block={b} live={live && !!b && b.type === 'tool_use'} />
