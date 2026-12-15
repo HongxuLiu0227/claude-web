@@ -10,6 +10,7 @@ export interface BootInfo {
   platform: string;
   remoteCap?: boolean;
   maxMessageBytes?: number;
+  deliveryEpoch?: string;
   cookieAuth?: boolean;
 }
 
@@ -38,6 +39,24 @@ export interface ImageAttachment {
   name?: string;
 }
 
+/* 仅保存在当前页面。原 chatId 用于查回执，sessionId 用于从历史列表重新打开。 */
+export interface Delivery {
+  key: number;
+  chatId: string;
+  sessionId: string | null;
+  cwd: string;
+  requestId: string;
+  deliveryEpoch: string;
+  text: string;
+  images: ImageAttachment[];
+  draftRev?: number; // 仅当这次发送实际取走过输入框里的草稿时才有值
+}
+
+export interface SendIssue extends Delivery {
+  state: 'rejected' | 'checking' | 'unknown' | 'expired';
+  reason: string;
+}
+
 /* 渲染用消息块。历史回放时由服务端 normalizeTranscript 规整好形状；
  * 流式时由前端按 content_block_* 事件组装（text.done=false 表示还在流式追加） */
 export type Block =
@@ -60,7 +79,7 @@ export interface Msg {
   blocks?: Block[]; // user/assistant
   text?: string; // system 通知
   isError?: boolean; // system 错误通知
-  failed?: boolean; // user 消息发送失败（被拒/未投送），保留供复制重发
+  issue?: SendIssue; // 渲染时附加，不能混入服务端历史
   ts?: string | null;
   model?: string;
 }

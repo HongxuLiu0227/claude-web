@@ -27,9 +27,11 @@ export function clearToken() {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  deliveryEpoch?: string;
+  constructor(message: string, status: number, deliveryEpoch?: string) {
     super(message);
     this.status = status;
+    this.deliveryEpoch = deliveryEpoch;
   }
 }
 
@@ -45,11 +47,13 @@ export async function api<T = unknown>(path: string, opts: RequestInit = {}): Pr
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let deliveryEpoch: string | undefined;
     try {
-      const j = (await res.json()) as { error?: string };
+      const j = (await res.json()) as { error?: string; deliveryEpoch?: string };
       if (j.error) msg = j.error;
+      if (typeof j.deliveryEpoch === 'string') deliveryEpoch = j.deliveryEpoch;
     } catch { /* ignore */ }
-    throw new ApiError(msg, res.status);
+    throw new ApiError(msg, res.status, deliveryEpoch);
   }
   return (await res.json()) as T;
 }

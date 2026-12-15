@@ -39,7 +39,7 @@ const server = http.createServer((req, res) => {
       return;
     }
     res.end(JSON.stringify(req.url.startsWith('/api/bootstrap')
-      ? { cwd: ROOT, claudeVersion: 'render-test', permissionModes: ['plan'] }
+      ? { cwd: ROOT, claudeVersion: 'render-test', permissionModes: ['plan'], deliveryEpoch: 'render-test' }
       : { sessions: [] }));
     return;
   }

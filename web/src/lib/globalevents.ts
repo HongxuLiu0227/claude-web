@@ -21,7 +21,7 @@ export function connectGlobalEvents() {
     };
     ws.onclose = () => {
       ws = null;
-      // 未登录导致的断开不自动重连（登录框会拦截，登录成功后整页刷新重建）
+      // 登录后由 App 重建列表连接。
       if (!closed && !useStore.getState().loginRequired) setTimeout(connect, 2000);
     };
   };
