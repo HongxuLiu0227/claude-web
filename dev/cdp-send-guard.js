@@ -1,7 +1,7 @@
 /* 浏览器端验证发送、重连与切换会话（构建当前源码后运行）：
  *  T5 等待连接期间切换会话 → 消息不投送、原文还原
  *  T6 服务端 409 拒绝 → 原文还原到输入框、可重发
- *  T7 重连后同一回复保持一个气泡
+ *  T7 生成中真正断开 WS 并错过 result → 重连从转录恢复，不重发、不丢草稿
  *  T8 历史刷新晚于会话切换 → 正文和 Token 用量不串台
  *  T9 释放响应晚于会话切换 → 不打断新会话的流式输出
  *
@@ -134,6 +134,19 @@ const check = (name, ok, detail = '') => {
       } catch { return []; }
     };
 
+    // T7 要关闭页面实际使用的会话连接，期间阻止列表通知触发历史刷新。
+    await send_('Page.addScriptToEvaluateOnNewDocument', { source: `
+      window.WebSocket = class extends WebSocket {
+        constructor(...args) {
+          super(...args);
+          const path = new URL(this.url).pathname;
+          if (path === '/api/events') window.__chatSocket = this;
+          if (path === '/api/sessions/events') this.addEventListener('message', ev => {
+            if (window.__muteList) ev.stopImmediatePropagation();
+          });
+        }
+      };
+    ` });
     await send_('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
     await sleep(3500);
 
@@ -286,31 +299,69 @@ const check = (name, ok, detail = '') => {
     check('T6b 被拒文未进入进程', !mockMsgs().includes('T6B-被拒文'), '');
     check('T6b 有服务端原因提示', await evaluate(`document.body.innerText.includes('正在生成中')`));
 
-    /* ================= T7：WS 断线重连不把同一回复拆成两个气泡 ================= */
-    await newChat();
-    await evaluate(`(() => {
-      const ta = document.querySelector('textarea');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, 'T7-重连测试');
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      window.__cw.useStore.setState({ settings: { model: '', extra: '--mock-delay=3000', defPerm: 'bypassPermissions' } });
-      [...document.querySelectorAll('button')].find(x => x.title === '发送').click();
-      return 'ok';
-    })()`);
-    await sleep(4500); // mock 延迟 3s 后开始流式，确保已在生成中
-    await evaluate(`window.__cw.reconnect(); 'reconnecting'`);
-    if (!(await waitStatus('空闲', 25000))) throw new Error('T7 回合未完成');
-    await sleep(500);
-    const assistantBubbles = await evaluate(`[...document.querySelectorAll('main div.px-6.py-2')].filter(e => !e.className.includes('justify-end')).length`);
-    check('T7 重连后同一回复只有一个气泡', assistantBubbles === 1, `assistant 气泡数=${assistantBubbles}`);
-
     const waitFor = async (expr, label) => {
       for (let i = 0; i < 200; i++) {
-        if (await evaluate(expr)) return;
+        if (typeof expr === 'function' ? expr() : await evaluate(expr)) return;
         await sleep(50);
       }
       throw new Error('等待超时：' + label);
     };
+
+    /* T7：页面在生成中断开，独立观察连接等待同一轮的 result 和空闲状态 */
+    await newChat();
+    const chatId = await evaluate('window.__cw.useStore.getState().chatId');
+    const observer = new WebSocket(`ws://127.0.0.1:${PORT_SRV}/api/events?chatId=${encodeURIComponent(chatId)}&token=${TOKEN}`);
+    let result, ended = false;
+    observer.onmessage = ({ data }) => {
+      const m = JSON.parse(data);
+      if (m.k === 'ev' && m.d.type === 'result') result = m.d;
+      if (result && m.k === 'state' && m.status === 'idle') ended = true;
+    };
+    try {
+      await waitFor(() => observer.readyState === WebSocket.OPEN, 'T7 观察连接');
+      await evaluate(`window.__muteList = true;
+        window.__cw.useStore.setState(s => ({ settings: { ...s.settings, extra: '' } }));
+        window.__cw.send('T7-重连测试')`);
+      await waitFor(`((s) => s.runningInfo && s.messages.at(-1)?.blocks?.some(b => b.type === 'text' && b.text))
+        (window.__cw.useStore.getState())`, 'T7 已收到部分正文');
+      await evaluate(`(() => {
+        const ta = document.querySelector('textarea');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'T7-保留草稿');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        // 延迟交付真实 close 事件，确保自动重连一定晚于 mock 完成，不赌重试定时器。
+        const old = window.__oldSocket = window.__chatSocket;
+        const onclose = old.onclose;
+        old.onclose = ev => { window.__deliverClose = () => onclose.call(old, ev); };
+        old.close();
+      })()`);
+      await waitFor('!!window.__deliverClose', 'T7 会话连接关闭');
+      await waitFor(() => ended, 'T7 服务端完成回合');
+      check('T7 页面已断开且确实错过 result', await evaluate(`window.__oldSocket.readyState === WebSocket.CLOSED
+        && window.__oldSocket === window.__chatSocket && window.__cw.useStore.getState().status === 'running'`));
+
+      // mock 不写转录。这里只补齐磁盘数据，禁用全局通知直到页面自行重连并恢复。
+      appendHistory(result.session_id, 'user', 'T7-重连测试');
+      appendHistory(result.session_id, 'assistant', result.result, 7000);
+      await evaluate('window.__deliverClose()');
+      await waitFor(`window.__chatSocket !== window.__oldSocket && window.__chatSocket.readyState === WebSocket.OPEN
+        && window.__cw.useStore.getState().status === 'idle'`, 'T7 新连接收到空闲状态');
+      for (let i = 0; i < 80; i++) {
+        if (await evaluate('window.__cw.useStore.getState().contextTokens === 7000')) break;
+        await sleep(50);
+      }
+      const { messages, runningInfo, contextTokens } = await evaluate('window.__cw.useStore.getState()');
+      const replies = messages.filter(m => m.role === 'assistant');
+      check('T7 重连恢复磁盘完整回复且只有一个气泡', replies.length === 1
+        && replies[0].blocks?.some(b => b.type === 'text' && b.text === result.result) && contextTokens === 7000);
+      check('T7 已清除生成中指示', runningInfo === null);
+      check('T7 草稿仍在当前输入框', (await draftValue()) === 'T7-保留草稿');
+      check('T7 未重复投送', mockMsgs().filter(t => t === 'T7-重连测试').length === 1
+        && await evaluate("window.__fetches.filter(f => f.body === 'T7-重连测试').length === 1"));
+    } finally {
+      observer.close();
+      await evaluate('window.__muteList = false');
+    }
+
     const openHistory = async (id) => {
       const button = `[...document.querySelectorAll('aside button')].find(b => b.textContent.includes('${id}'))`;
       if (!(await click(button))) throw new Error('侧栏找不到会话 ' + id);

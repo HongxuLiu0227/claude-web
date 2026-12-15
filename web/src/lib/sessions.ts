@@ -105,9 +105,10 @@ export async function openSession(s: { id: string; cwd?: string; recordKey?: str
 
 /* 正在查看的历史会话在外部有更新（比如终端里的 claude 还在聊这个会话）时重新拉取。
  * 前缀合并：只有变化的部分重新分配 key，保留前缀条目身份 → 滚动位置天然保持。 */
-export async function reloadOpenSession() {
+export async function reloadOpenSession(recover = false) {
   const st = getState();
-  if (!st.sessionId || !st.chatId.startsWith('s:')) return;
+  // 重连时，新建页也需要用已取得的正式 ID 补齐离线时的消息。
+  if (!st.sessionId || (!recover && !st.chatId.startsWith('s:'))) return;
   if (st.status === 'running' || st.status === 'starting') return;
   const view = openSeq;
   const seq = ++reloadSeq;
@@ -120,7 +121,7 @@ export async function reloadOpenSession() {
       || current.status === 'running' || current.status === 'starting') return;
     const items = data.items || [];
     const sig = historySig(items);
-    if (sig === st.histSig) return;
+    if (!items.length || (!recover && sig === st.histSig)) return;
     const old = st.messages;
     let i = 0;
     const strip = (m: Omit<Msg, 'key'> & { key?: number }) => {
@@ -128,10 +129,13 @@ export async function reloadOpenSession() {
       return JSON.stringify(rest);
     };
     while (i < old.length && i < items.length && strip(old[i]) === strip(items[i])) i++;
+    // 转录不包含本页未发送的消息和本地错误提示，不能在补拉时丢弃。
+    const local = old.slice(i).filter(m => m.failed || (m.role === 'system' && m.isError && !m.ts));
     setState({
       histSig: sig,
+      recordKey: data.recordKey ?? st.recordKey,
       contextTokens: typeof data.contextTokens === 'number' ? data.contextTokens : st.contextTokens,
-      messages: [...old.slice(0, i), ...assignKeys(items.slice(i))],
+      messages: [...old.slice(0, i), ...assignKeys(items.slice(i)), ...local],
     });
   } catch { /* 网络抖动就等下一次通知 */ }
 }

@@ -8,7 +8,7 @@
 import { api, ApiError, wsUrl } from './api';
 import { getState, nextKey, setState, useStore } from './store';
 import type { Block, ImageAttachment, Msg } from './types';
-import { clearDeletedSession, persist, scheduleRefreshSessions, setHint } from './sessions';
+import { clearDeletedSession, persist, reloadOpenSession, scheduleRefreshSessions, setHint } from './sessions';
 
 /* 当前流式回合的元数据（高频变化，不进 store；渲染数据按帧合批快照，仅脏块换新引用） */
 interface TurnMeta {
@@ -385,7 +385,10 @@ export function connectChatSSE(): Promise<void> {
     const st = getState();
     if (es && esChatId === st.chatId && es.readyState <= 1) return resolve();
 
-    closeChatSSE(esChatId === st.chatId && esChatId !== '');
+    const reconnecting = esChatId === st.chatId && esChatId !== '';
+    let recoverWhenIdle = reconnecting;
+    let firstState = true;
+    closeChatSSE(reconnecting);
     const source = new WebSocket(wsUrl(
       `/api/events?chatId=${encodeURIComponent(st.chatId)}&cwd=${encodeURIComponent(st.cwd || '')}&pageId=${pageId}`,
     ));
@@ -402,8 +405,13 @@ export function connectChatSSE(): Promise<void> {
       let msg: Record<string, unknown>;
       try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
       switch (msg.k) {
-        case 'state':
-          if (msg.status === 'running' || msg.status === 'starting') activitySeq++;
+        case 'state': {
+          const busy = msg.status === 'running' || msg.status === 'starting';
+          if (busy) activitySeq++;
+          if (firstState && busy) recoverWhenIdle = true;
+          firstState = false;
+          // 可能错过 result。先封口旧的流式块，再用转录恢复整轮内容。
+          if (recoverWhenIdle && !busy && (turn || getState().runningInfo)) finishTurn(null);
           setState({
             status: (msg.status as 'idle') || 'idle',
             procAlive: typeof msg.procAlive === 'boolean' ? msg.procAlive : getState().procAlive,
@@ -417,7 +425,12 @@ export function connectChatSSE(): Promise<void> {
             modelId: (msg.model as string) || getState().modelId,
             contextWindow: msg.model && msg.model !== getState().modelId ? 0 : getState().contextWindow,
           });
+          if (recoverWhenIdle && !busy) {
+            recoverWhenIdle = false;
+            void reloadOpenSession(true);
+          }
           break;
+        }
         case 'user-message':
           if (Array.isArray(msg.blocks)) {
             const user: Msg = { key: nextKey(), role: 'user', blocks: msg.blocks as Block[] };
