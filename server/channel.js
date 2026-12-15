@@ -10,9 +10,12 @@
 const globalClients = new Set();
 
 /** 向某个 chat 的所有客户端广播事件 */
-function sseSend(chat, kind, data) {
-  const payload = JSON.stringify({ k: kind, ...data });
+function sseSend(chat, kind, data, excludePage) {
+  let payload;
   for (const ws of chat.clients) {
+    if (excludePage && ws.pageId === excludePage) continue;
+    // 单端发送大图时无需再次序列化整条消息。
+    payload ??= JSON.stringify({ k: kind, ...data });
     try { ws.send(payload); } catch { chat.clients.delete(ws); }
   }
 }

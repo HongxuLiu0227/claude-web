@@ -505,7 +505,7 @@ function onClaudeLine(chat, line) {
     chat.modelInfo = { id: evt.model, tools: (evt.tools || []).length };
     chat.ready = true;
     const queued = chat.pending.splice(0);
-    for (const q of queued) writeUserMessage(chat, q.text, q.images);
+    for (const q of queued) writeUserMessage(chat, q);
     if (!queued.length && chat.status === 'starting') chat.status = 'idle';
     broadcastState(chat);
     scheduleIdleReap(chat);
@@ -530,7 +530,7 @@ function asciiJson(obj) {
   return JSON.stringify(obj).replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-function writeUserMessage(chat, text, images = []) {
+function writeUserMessage(chat, { text, images = [], pageId }) {
   if (!chat.proc) return false;
   clearIdleTimer(chat);
   const content = [];
@@ -554,6 +554,10 @@ function writeUserMessage(chat, text, images = []) {
     log('send', chat.id, line.length + 'B', `imgs=${images ? images.length : 0}`, 'ready=' + chat.ready);
     chat.status = 'running';
     broadcastState(chat);
+    // 只有写入成功的消息才展示给同会话的其他页面，发起页已有本地气泡。
+    const blocks = images.map(({ mediaType, data }) => ({ type: 'image', mediaType, data }));
+    if (text && text.trim()) blocks.push({ type: 'text', text });
+    sseSend(chat, 'user-message', { blocks }, pageId);
     if (chat.sessionId || chat.id.startsWith('s:')) broadcastSessionsChanged();
     return true;
   } catch (err) {
@@ -605,14 +609,14 @@ function submitMessage(chat, req) {
     restartClaude(chat);
     return { ok: true };
   }
-  writeUserMessage(chat, req.text, req.images);
+  writeUserMessage(chat, req);
   return { ok: true };
 }
 
 function flushPending(chat) {
   if (!chat.proc) return;
   const queued = chat.pending.splice(0);
-  for (const q of queued) writeUserMessage(chat, q.text, q.images);
+  for (const q of queued) writeUserMessage(chat, q);
 }
 
 /** 停止：重启等待中 → 取消 respawn（旧进程清理继续）；旧进程退役中 → 无可中断；

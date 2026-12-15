@@ -31,6 +31,8 @@ const toolBlocks = new Map<string, ToolBlock>();
 
 let es: WebSocket | null = null;
 let esChatId = '';
+// 每个页面独立标识，用于去掉自己发送的消息回显。不同标签页不能共享它。
+const pageId = crypto.getRandomValues(new Uint32Array(4)).join('-');
 let activitySeq = 0;
 
 function cancelScheduledPush() {
@@ -385,7 +387,7 @@ export function connectChatSSE(): Promise<void> {
 
     closeChatSSE(esChatId === st.chatId && esChatId !== '');
     const source = new WebSocket(wsUrl(
-      `/api/events?chatId=${encodeURIComponent(st.chatId)}&cwd=${encodeURIComponent(st.cwd || '')}`,
+      `/api/events?chatId=${encodeURIComponent(st.chatId)}&cwd=${encodeURIComponent(st.cwd || '')}&pageId=${pageId}`,
     ));
     es = source;
     esChatId = st.chatId;
@@ -415,6 +417,12 @@ export function connectChatSSE(): Promise<void> {
             modelId: (msg.model as string) || getState().modelId,
             contextWindow: msg.model && msg.model !== getState().modelId ? 0 : getState().contextWindow,
           });
+          break;
+        case 'user-message':
+          if (Array.isArray(msg.blocks)) {
+            const user: Msg = { key: nextKey(), role: 'user', blocks: msg.blocks as Block[] };
+            setState({ messages: [...getState().messages, user] });
+          }
           break;
         case 'ev':
           handleEvent((msg.d || {}) as Record<string, unknown>);
@@ -471,6 +479,7 @@ export async function send(text: string, explicitImages?: ImageAttachment[]) {
   /* 发送开始时固定目标与配置（快照）：await 期间切换会话也不能把消息改投到别处 */
   const req = {
     chatId: st.chatId,
+    pageId,
     cwd: st.cwd,
     text,
     images: imgs.length ? imgs.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,

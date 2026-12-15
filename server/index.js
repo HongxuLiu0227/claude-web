@@ -255,6 +255,7 @@ function handleUpgrade(req, socket, head) {
     }
     const chat = getChat(chatId, url.searchParams.get('cwd') || '');
     wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.pageId = url.searchParams.get('pageId');
       onUpgrade(ws, chat.clients);
       ws.on('close', () => {
         if (!chat.proc && !chat.restarting && !chat.clients.size && !chat.sessionId && chats.get(chat.id) === chat) {
@@ -284,6 +285,7 @@ app.post('/api/chat', (req, res) => {
 
   const msg = {
     text,
+    pageId: typeof body.pageId === 'string' ? body.pageId : '',
     images: imgCheck.images,
     cwd: typeof body.cwd === 'string' ? body.cwd : '',
     sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',

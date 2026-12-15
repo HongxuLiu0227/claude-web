@@ -79,13 +79,14 @@ function pidAlive(pid) {
 }
 
 /* 打开一个 chat 的 WS 事件流，返回事件收集器（Node 自带 WebSocket 客户端） */
-function openChatStream(chatId, base = BASE) {
+function openChatStream(chatId, base = BASE, pageId = '') {
   const seen = {
     inits: [],        // { argv, pid, session_id }
     results: 0,
     resultTexts: [],
     exits: [],
     notices: [],
+    userMessages: [],
     states: [],
     perms: [],        // state 帧里的 permissionMode（首帧与后续一致性的断言依据）
     procAlives: [],
@@ -94,7 +95,7 @@ function openChatStream(chatId, base = BASE) {
     close: null,
   };
   const wsUrl = base.replace(/^http/, 'ws')
-    + `/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}`;
+    + `/api/events?chatId=${chatId}&cwd=${encodeURIComponent(ROOT)}&token=${TOKEN}&pageId=${pageId}`;
   const ws = new WebSocket(wsUrl);
   seen.close = () => { try { ws.close(); } catch { /* ignore */ } };
   ws.onmessage = (ev) => {
@@ -104,6 +105,7 @@ function openChatStream(chatId, base = BASE) {
     else if (m.k === 'error') seen.errors.push(m.text);
     else if (m.k === 'exit') seen.exits.push(m);
     else if (m.k === 'notice') seen.notices.push(m.text);
+    else if (m.k === 'user-message') seen.userMessages.push(m.blocks);
     else if (m.k === 'ev') {
       const d = m.d;
       if (d.type === 'system' && d.subtype === 'init') {
@@ -767,6 +769,23 @@ async function main() {
       check('S6c 新连接接到原回合增量及结果，未双开也未执行追加消息',
         reopened.text.length > 0 && reopened.results === 1 && pidAlive(pid)
         && !logSince('REOPEN-1').some((r) => r.event === 'start' || r.text === 'REOPEN-2'));
+      // 模拟另一端在同一正式会话里发图文，临时 ID 所在页和观察者都应同步。
+      const desktop = openChatStream(tempId, BASE, 'desktop');
+      const phone = openChatStream(chatId, BASE, 'phone');
+      await waitFor(() => desktop.states.length && phone.states.length, 5000, 'S6c 两端已订阅');
+      const images = [{ mediaType: 'image/png', data: 'YWJj' }];
+      const next = await postChat(chatId, 'PHONE-NEXT', { sessionId, pageId: 'phone', permissionMode: 'plan', images });
+      const refused = await postChat(tempId, 'DESKTOP-BUSY', { sessionId, pageId: 'desktop', permissionMode: 'plan' });
+      await waitFor(() => desktop.results === 1 && phone.results === 1, 10000, 'S6c 多端同步完成');
+      const blocks = desktop.userMessages[0] || [];
+      check('S6c 另一页只收到一次已发送图文，发送页不重复显示',
+        next.status === 200 && desktop.userMessages.length === 1 && phone.userMessages.length === 0
+        && blocks[0]?.type === 'image' && blocks[0]?.data === images[0].data && blocks[1]?.text === 'PHONE-NEXT');
+      check('S6c 被拒绝的消息未同步，两个页面仍由同一进程回复',
+        refused.status === 409 && reopened.userMessages.length === 1 && desktop.inits[0]?.pid === pid
+        && phone.inits[0]?.pid === pid && desktop.results === 1 && phone.results === 1);
+      desktop.close();
+      phone.close();
       reopened.close();
     }
 
