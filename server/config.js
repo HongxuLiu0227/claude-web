@@ -9,10 +9,15 @@ function parseArgv(list) {
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     if (!a.startsWith('--')) continue;
-    const key = a.replace(/^--/, '');
+    const inlineRoot = a.startsWith('--browse-root=');
+    const key = inlineRoot ? 'browse-root' : a.slice(2);
     const next = list[i + 1];
-    if (next && !next.startsWith('--')) { out[key] = next; i++; }
-    else out[key] = true;
+    const value = inlineRoot ? a.slice('--browse-root='.length)
+      : next && !next.startsWith('--') ? list[++i] : true;
+    if (key === 'browse-root') {
+      if (value === true || !value.trim()) throw new Error('--browse-root 需要一个目录路径');
+      (out[key] ??= []).push(value);
+    } else out[key] = value;
   }
   return out;
 }
