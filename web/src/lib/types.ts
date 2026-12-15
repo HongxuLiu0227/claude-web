@@ -21,6 +21,8 @@ export interface SessionMeta {
   cwd: string;
   title: string;
   customTitle?: string;
+  pinnedAt?: number | null;
+  favorite?: boolean;
   mtime: number;
   size: number;
   msgs: number;

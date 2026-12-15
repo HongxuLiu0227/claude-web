@@ -132,6 +132,20 @@ body {
   input, textarea { font-size: 16px; }
 }
 
+/* 横屏搜索时，给软键盘上方的会话列表留出可点的一整行。 */
+@container sidebar (height < 20rem) {
+  .sidebar-version { display: none; }
+  .sidebar-header { height: 44px; }
+  .session-filters {
+    grid-template-columns: minmax(0, 1fr) 7.5rem;
+    align-items: center;
+    padding: 4px 8px;
+  }
+  .session-filters [role="group"] { padding: 2px; }
+  .session-filters [role="group"] button { min-height: 34px; }
+  .session-filters [role="group"] button span { display: none; }
+}
+
 /* 横屏软键盘打开后，让输入框和发送按钮共享一行，给消息留出空间。 */
 @container chat (height < 20rem) {
   .return-to-bottom span { display: none; }

@@ -86,7 +86,7 @@ npm run build     # 构建前端到 web/dist（生产模式由服务端直接 se
 npm test          # e2e 测试：mock CLI，不消耗 API（鉴权/限流/WS/进程重启/增量转录/空闲回收等 100+ 项）
 # 构建后可用本机 Chrome 跑浏览器回归
 node dev/cdp-perm.js          # 权限切换和新对话默认值
-node dev/cdp-send-guard.js    # 发送、图文重试、回执核对、断线恢复和会话切换
+node dev/cdp-send-guard.js    # 置顶与收藏同步、发送、图文重试、回执核对、断线恢复和会话切换
 node dev/cdp-render-guard.js  # 渲染容错、图片、上下文用量与手机布局
 ```
 
@@ -111,6 +111,16 @@ node dev/cdp-render-guard.js  # 渲染容错、图片、上下文用量与手机
 | 换个目录 | `cd` 再启动 | 新建对话时选目录 |
 
 **会话是同一份。** 网页里聊的内容同样写进 `~/.claude/projects/<项目>/<sessionId>.jsonl`，所以在网页里开的历史会话可以接着聊，在终端里 `claude --resume <id>` 也能接着聊。
+
+### 置顶和收藏
+
+打开侧栏，点会话右侧的「…」。手机上先点左上角的会话列表按钮。
+
+- **置顶会话**会移到列表顶部，显示所属项目，最近置顶的排在最前。取消置顶后，会话按更新时间回到原项目分组。
+- **收藏会话**会添加星标。点搜索框下方的「收藏」可只看收藏，仍可按标题或项目路径搜索。切回「全部」会保留搜索词。
+- 两个标记彼此独立。比如，你可以收藏一组学习笔记，只把今天要看的那一条置顶。
+
+连接同一台 Claude Web 服务的设备共享标记。服务端将标记单独保存在 `~/.claude-web/session-flags.json`，不会改动 Claude 的转录文件。改名和继续聊天都会保留标记，通过网页删除会话时会清理标记。移动或替换转录文件后需要重新标记。
 
 ### 会话和附件
 
@@ -216,6 +226,7 @@ claude-web/
 │  ├─ index.js                路由 / 静态服务 / WS upgrade / 自检 / 启动
 │  ├─ claude.js               claude 进程管理：spawn / resume / 空闲回收 / interrupt
 │  ├─ transcripts.js          jsonl 转录解析 + fs.watch 变更监听
+│  ├─ session-flags.js        按转录文件标识保存置顶和收藏
 │  ├─ channel.js              两条 WebSocket 通道（聊天事件 / 列表刷新）
 │  ├─ tunnel.js               公网隧道（cloudflared / localtunnel）
 │  ├─ auth.js                 访问令牌 / 会话 Cookie / 登录限流 / Origin 校验

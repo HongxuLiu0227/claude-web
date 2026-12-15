@@ -145,6 +145,86 @@ function argvHas(argv, flag, value) {
   return i >= 0 && (value === undefined || argv[i + 1] === value);
 }
 
+async function checkSessionFlags() {
+  const dir = path.join(FAKE_CLAUDE_HOME, 'projects', 'marks');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'star.jsonl');
+  const original = JSON.stringify({ type: 'user', sessionId: 'star', cwd: dir, message: { content: '收藏测试' } }) + '\n';
+  fs.writeFileSync(file, original);
+  fs.utimesSync(file, 100, 100);
+  const disk = path.join(TMP, '.claude-web', 'session-flags.json');
+  const records = async () => JSON.parse((await get('/api/sessions')).body).sessions;
+  const before = await records();
+  const target = before.find(s => s.id === 'star');
+  const { id, recordKey } = target;
+  const update = async (patch, action = 'flags') => {
+    const response = await fetch(BASE + '/api/session/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+      body: JSON.stringify({ id, recordKey, ...patch }),
+    });
+    return { status: response.status, ...await response.json() };
+  };
+  const invalid = await Promise.all([{}, { pinned: 1 }, { pinned: true, favorite: null },
+    { favorite: false, recordKey: undefined }].map(patch => update(patch)));
+  check('标记必须提供文件标识和布尔值，非法请求不创建文件',
+    invalid.every(r => r.status === 400) && !fs.existsSync(disk));
+
+  const ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/api/sessions/events?token=' + TOKEN);
+  let notices = 0;
+  ws.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.k === 'sessions-changed' && message.listOnly === true) notices++;
+  };
+  await waitFor(() => ws.readyState === WebSocket.OPEN, 5000, '订阅会话标记变化');
+  const pin = await update({ pinned: true });
+  const again = await update({ pinned: true });
+  const both = await update({ favorite: true });
+  await waitFor(() => notices >= 2, 5000, '标记变化通知');
+  ws.close();
+  check('重复置顶保留顺序，仅在真实变更时通知其他页面刷新列表', notices === 2
+    && pin.ok && pin.recordKey === recordKey && pin.pinnedAt > 0 && pin.favorite === false
+    && again.pinnedAt === pin.pinnedAt && both.pinnedAt === pin.pinnedAt && both.favorite);
+  const after = await records();
+  const marked = after.find(s => s.id === id);
+  check('标记保存在独立文件中，未改动转录、标题或原列表顺序',
+    JSON.parse(fs.readFileSync(disk, 'utf8'))[recordKey].favorite && marked.favorite && marked.pinnedAt === pin.pinnedAt
+    && marked.mtime === target.mtime && marked.title === target.title && fs.readFileSync(file, 'utf8') === original
+    && after.map(s => s.recordKey).join() === before.map(s => s.recordKey).join());
+  await update({ title: '收藏后改名' }, 'rename');
+  fs.appendFileSync(file, JSON.stringify({ type: 'assistant', message: { content: [] } }) + '\n');
+  const renamed = (await records()).find(s => s.id === id);
+  check('改名和追加回复后保留原标记', renamed.title === '收藏后改名' && renamed.favorite && renamed.pinnedAt === pin.pinnedAt);
+  const unpin = await update({ pinned: false });
+  const clear = await update({ favorite: false });
+  check('取消置顶保留收藏，全部取消移除磁盘条目', unpin.favorite && unpin.pinnedAt === null
+    && !clear.favorite && clear.pinnedAt === null && !JSON.parse(fs.readFileSync(disk, 'utf8'))[recordKey]);
+  await update({ pinned: true, favorite: true });
+  const saved = fs.readFileSync(disk, 'utf8');
+  for (const broken of ['{', JSON.stringify({ [recordKey]: { favorite: 'invalid' } })]) {
+    fs.writeFileSync(disk, broken);
+    const failed = await update({ favorite: false });
+    check('标记文件损坏时列表仍可用，修改明确失败且不覆盖文件',
+      (await records()).some(s => s.id === id) && failed.status === 500 && !!failed.error
+      && fs.readFileSync(disk, 'utf8') === broken);
+  }
+  fs.writeFileSync(disk, saved);
+  const copy = path.join(dir, '..', 'marks-copy', 'star.jsonl');
+  fs.mkdirSync(path.dirname(copy));
+  fs.copyFileSync(file, copy);
+  const copies = (await records()).filter(s => s.id === id);
+  check('同 ID 副本冲突期间暂停标记显示和编辑', copies.length === 2
+    && copies.every(s => s.conflict && !s.favorite && !s.pinnedAt) && (await update({ pinned: false })).status === 409);
+  fs.renameSync(file, file + '.bak');
+  fs.renameSync(copy, file);
+  const replacement = (await records()).find(s => s.id === id);
+  check('替换文件不继承旧标记，旧页面不能改动新记录', replacement.recordKey !== recordKey
+    && !replacement.favorite && !replacement.pinnedAt && (await update({ favorite: false })).status === 409);
+  fs.unlinkSync(file);
+  fs.renameSync(file + '.bak', file);
+  check('删除会话清理标记', (await update({}, 'delete')).ok && !JSON.parse(fs.readFileSync(disk, 'utf8'))[recordKey]);
+}
+
 async function main() {
   /* 小容量回执表模拟换代，不让被淘汰的编号重新变成可执行的新消息。 */
   {
@@ -1089,6 +1169,8 @@ async function main() {
       const mismatch = write('copy-b', 'mismatch', 'other-id');
       check('文件名与会话 ID 不符时拒绝删除', (await edit('delete', 'mismatch')).status === 409 && fs.existsSync(mismatch));
     }
+
+    await checkSessionFlags();
 
     /* ================= 会话重命名 / 删除（含杀活进程） & 上下文 Token 水位 ================= */
     {

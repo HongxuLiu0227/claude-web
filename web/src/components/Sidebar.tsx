@@ -1,12 +1,13 @@
-/* 侧边栏：按 cwd 分组的历史会话列表（组头 sticky）、重命名与两步确认删除、客户端搜索、底部 Claude 版本。
+/* 侧边栏：置顶区、按项目分组的历史会话、收藏筛选与搜索。
  * 桌面常驻，移动端用模态抽屉，只挂载一份会话列表。 */
 import { useEffect, useMemo, useState } from 'react';
-import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { Pin, Plus, Search, Star, X } from 'lucide-react';
 import { Dialog } from 'radix-ui';
 import { setState, useStore } from '@/lib/store';
-import { deleteSession, openSession, renameSession } from '@/lib/sessions';
+import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib/sessions';
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
+import { SessionActions } from './SessionActions';
 
 function timeAgo(ms: number): string {
   const d = Date.now() - ms;
@@ -26,7 +27,34 @@ function shortPath(p: string): string {
 
 const desktop = window.matchMedia('(min-width: 64rem)');
 
+// 请求可能晚于手机抽屉关闭，操作进度和错误跟随常驻组件。
+function useSessionFlags() {
+  const [saving, setSaving] = useState<Set<string>>(new Set());
+  const [flagError, setFlagError] = useState('');
+
+  const changeFlag = async (s: SessionMeta, change: Parameters<typeof setSessionFlag>[1]) => {
+    const key = s.recordKey;
+    if (!key || s.conflict || saving.has(key)) return;
+    setFlagError('');
+    setSaving(prev => new Set(prev).add(key));
+    try {
+      await setSessionFlag(s, change);
+    } catch (e) {
+      setFlagError('未能保存标记。' + (e as Error).message);
+    } finally {
+      setSaving(prev => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
+  return { saving, flagError, setFlagError, changeFlag };
+}
+
 export function Sidebar() {
+  const flags = useSessionFlags();
   const open = useStore((s) => s.sidebarOpen);
   const [wide, setWide] = useState(desktop.matches);
   useEffect(() => {
@@ -40,8 +68,8 @@ export function Sidebar() {
 
   if (wide) {
     return (
-      <aside className="hidden lg:flex w-72 shrink-0 flex-col bg-card border-r border-border">
-        <SidebarContent />
+      <aside className="hidden lg:flex w-72 shrink-0 flex-col bg-card border-r border-border [container:sidebar/size]">
+        <SidebarContent {...flags} />
       </aside>
     );
   }
@@ -56,9 +84,9 @@ export function Sidebar() {
               e.preventDefault();
             }
           }}>
-          <aside className="fixed left-0 top-[var(--view-top)] z-50 flex h-[var(--view-height)] w-[min(20rem,88vw)] flex-col bg-card border-r border-border animate-in slide-in-from-left">
+          <aside className="fixed left-0 top-[var(--view-top)] z-50 flex h-[var(--view-height)] w-[min(20rem,88vw)] flex-col bg-card border-r border-border animate-in slide-in-from-left [container:sidebar/size]">
             <Dialog.Title className="sr-only">会话列表</Dialog.Title>
-            <SidebarContent />
+            <SidebarContent {...flags} />
           </aside>
         </Dialog.Content>
       </Dialog.Portal>
@@ -66,31 +94,46 @@ export function Sidebar() {
   );
 }
 
-function SidebarContent() {
+function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnType<typeof useSessionFlags>) {
   const sessions = useStore((s) => s.sessions);
   const loaded = useStore((s) => s.sessionsLoaded);
   const chatId = useStore((s) => s.chatId);
   const sessionId = useStore((s) => s.sessionId);
   const boot = useStore((s) => s.boot);
-  const [query, setQuery] = useState('');
+  const query = useStore(s => s.search);
+  const favoritesOnly = useStore(s => s.favoritesOnly);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  /* 按 cwd 分组，保持全局 mtime 倒序（服务端已排好） */
-  const groups = useMemo(() => {
+  // 仅调整侧栏的显示顺序，最近工作目录等其他地方仍按原来的更新时间排序。
+  const { groups, favorites } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const filtered = q
-      ? sessions.filter((s) => (s.title + ' ' + s.cwd).toLowerCase().includes(q))
-      : sessions;
+    const pinned: SessionMeta[] = [];
+    let favorites = 0;
     const map = new Map<string, SessionMeta[]>();
-    for (const s of filtered) {
+    for (const s of sessions) {
+      if (s.favorite && !s.conflict) favorites++;
+      else if (favoritesOnly) continue;
+      if (q && !(s.title + ' ' + s.cwd).toLowerCase().includes(q)) continue;
+      if (s.pinnedAt && !s.conflict) {
+        pinned.push(s);
+        continue;
+      }
       const list = map.get(s.cwd) || [];
       list.push(s);
       map.set(s.cwd, list);
     }
-    return [...map.entries()];
-  }, [sessions, query]);
+    const groups = [...map].map(([cwd, list]) => ({ cwd, list, pinned: false }));
+    if (pinned.length) {
+      pinned.sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0));
+      groups.unshift({ cwd: '', list: pinned, pinned: true });
+    }
+    return { groups, favorites };
+  }, [sessions, query, favoritesOnly]);
+
+  const filter = (search: string, favoritesOnly: boolean) => {
+    setState({ search, favoritesOnly });
+  };
 
   const commitRename = (s: SessionMeta) => {
     if (editingId !== (s.recordKey || s.id) || s.conflict) return;
@@ -103,7 +146,7 @@ function SidebarContent() {
 
   return (
     <>
-      <div className="flex items-center justify-between px-4 h-14 border-b border-border shrink-0">
+      <div className="sidebar-header flex items-center justify-between px-4 h-14 border-b border-border shrink-0">
         <div className="flex items-center gap-2 font-semibold">
           <span className="text-primary text-lg">✦</span> Claude Web
         </div>
@@ -127,35 +170,68 @@ function SidebarContent() {
         </div>
       </div>
 
-      <div className="px-3 py-2 shrink-0">
-        <div className="relative">
+      <div className="session-filters px-3 pt-3 pb-2 shrink-0 grid gap-2">
+        <div className="relative min-w-0">
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setConfirmDeleteId(null); }}
+            onChange={(e) => filter(e.target.value, favoritesOnly)}
             placeholder="搜索会话…"
-            className="w-full rounded-lg bg-secondary border border-border pl-8 pr-3 py-1.5 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/50"
+            aria-label="搜索会话"
+            className="w-full rounded-lg bg-secondary border border-border pl-8 pr-9 py-1.5 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/50"
           />
+          {query && (
+            <button type="button" aria-label="清空搜索" onClick={() => filter('', favoritesOnly)}
+              className="absolute right-0 inset-y-0 grid w-9 place-items-center text-muted-foreground hover:text-foreground">
+              <X size={14} />
+            </button>
+          )}
         </div>
-      </div>
-
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 pb-2">
-        {loaded && !groups.length && (
-          <div className="text-center text-xs text-muted-foreground py-8">
-            {query ? '没有匹配的会话' : '还没有历史会话。点右上角 ＋ 新建一个。'}
+        <div className="flex gap-1 rounded-lg bg-secondary p-1" role="group" aria-label="筛选会话">
+          {[false, true].map(only => (
+            <button key={String(only)} type="button" title={only ? '只看收藏' : '全部会话'}
+              aria-pressed={favoritesOnly === only} onClick={() => filter(query, only)}
+              className={cn(
+                'flex flex-1 items-center justify-center gap-1.5 rounded-md min-h-7 max-lg:min-h-10 text-xs font-medium transition-colors',
+                favoritesOnly === only ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+              )}>
+              {only ? (
+                <>
+                  <Star size={13} className={cn(favoritesOnly && 'fill-current text-amber')} />
+                  收藏 <span className="text-[11px] tabular-nums text-muted-foreground">{favorites}</span>
+                </>
+              ) : '全部'}
+            </button>
+          ))}
+        </div>
+        {flagError && (
+          <div role="alert" className="col-span-full flex items-start justify-between gap-1 text-xs text-destructive">
+            <span>{flagError}</span>
+            <button type="button" aria-label="关闭错误提示" className="shrink-0 p-1" onClick={() => setFlagError('')}><X size={14} /></button>
           </div>
         )}
-        {groups.map(([cwd, list]) => (
-          <div key={cwd} className="mb-1">
-            <div className="sticky top-0 z-10 px-2 py-1.5 text-xs text-muted-foreground bg-sidebar bg-card flex items-center justify-between">
-              <span className="truncate" title={cwd}>{shortPath(cwd) || cwd}</span>
-              <span className="text-muted-foreground/60">{list.length}</span>
+      </div>
+
+      <div key={String(favoritesOnly)} className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 pb-2">
+        {loaded && !groups.length && (
+          <div className="text-center text-xs leading-6 text-muted-foreground py-8 px-2">
+            {query.trim() ? '没有匹配的会话' : favoritesOnly
+              ? <>还没有收藏的会话<br />在会话的「…」中选择「收藏会话」</>
+              : '还没有历史会话。点右上角 ＋ 新建一个。'}
+          </div>
+        )}
+        {groups.map(({ cwd, list, pinned }) => (
+          <section key={pinned ? 'pinned' : 'dir:' + cwd} data-pinned={pinned || undefined} className="mb-1">
+            <div className="sticky top-0 z-10 px-2 py-1.5 text-xs text-muted-foreground bg-card flex items-center justify-between gap-2">
+              {pinned
+                ? <span className="flex items-center gap-1.5 font-medium text-primary"><Pin size={13} /> 置顶</span>
+                : <span className="truncate" title={cwd}>{shortPath(cwd) || cwd || '未指定项目'}</span>}
+              <span className="text-muted-foreground/80 tabular-nums">{list.length}</span>
             </div>
             {list.map((s) => {
               const active = sessionId === s.id || chatId === 's:' + s.id;
               const key = s.recordKey || s.id;
               const isEditing = editingId === key && !s.conflict;
-              const isConfirming = confirmDeleteId === key;
               if (s.conflict) {
                 return (
                   <div key={key} className="px-3 py-2 text-xs text-muted-foreground">
@@ -199,86 +275,44 @@ function SidebarContent() {
               return (
                 <div
                   key={key}
-                  onMouseLeave={() => {
-                    if (isConfirming) setConfirmDeleteId(null);
-                  }}
+                  data-session-id={s.id}
                   className={cn(
-                    'group relative flex items-center rounded-lg mb-0.5 transition-colors',
-                    active
-                      ? 'bg-accent border border-primary/30'
-                      : 'hover:bg-accent/60 border border-transparent',
+                    'relative flex items-center rounded-lg mb-0.5 pr-1 border transition-colors',
+                    active ? 'bg-accent border-primary/30' : 'hover:bg-accent/60 border-transparent',
                   )}
                 >
                   <button
-                    type="button"
+                    type="button" title={s.title} aria-current={active || undefined}
                     onClick={() => void openSession(s)}
                     className="flex-1 min-w-0 text-left pl-3 pr-1 py-2"
                   >
                     <div className="flex items-center gap-1.5">
                       {(s.activeStatus === 'running' || s.activeStatus === 'starting') && (
-                        <span
-                          className="run-dot shrink-0"
-                          title={s.activeStatus === 'starting' ? '启动中' : '生成中'}
-                        />
+                        <span className="run-dot shrink-0" title={s.activeStatus === 'starting' ? '启动中' : '生成中'} />
                       )}
-                      <div className="text-xs truncate flex-1">{s.title}</div>
+                      <span className="text-[13px] truncate">{s.title}</span>
+                      {s.favorite && <Star size={12} aria-label="已收藏" className="shrink-0 fill-current text-amber" />}
                     </div>
-                    <div className="text-[11px] text-muted-foreground mt-0.5">
-                      {timeAgo(s.mtime)} · {s.msgs} 条
+                    <div className="flex gap-1.5 items-center text-[11px] text-muted-foreground mt-0.5">
+                      {pinned && <span className="truncate" title={s.cwd}>{shortPath(s.cwd) || '未指定项目'} ·</span>}
+                      <span className="shrink-0">{timeAgo(s.mtime)} · {s.msgs} 条</span>
                     </div>
                   </button>
-
-                  <div
-                    className={cn(
-                      'flex items-center gap-0.5 pr-1.5 shrink-0 transition-opacity',
-                      isConfirming
-                        ? 'opacity-100'
-                        : 'max-lg:opacity-70 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100',
-                    )}
-                  >
-                    <button
-                      type="button"
-                      title="重命名会话"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setConfirmDeleteId(null);
-                        setEditingId(key);
-                        setEditValue(s.title);
-                      }}
-                      className="grid place-items-center max-lg:size-10 rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background/70 transition-colors"
-                    >
-                      <Pencil className="size-4 lg:size-3" />
-                    </button>
-                    <button
-                      type="button"
-                      title={isConfirming ? '再次点击确认删除' : '删除会话'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (isConfirming) {
-                          setConfirmDeleteId(null);
-                          void deleteSession(s);
-                        } else {
-                          setConfirmDeleteId(key);
-                        }
-                      }}
-                      className={cn(
-                        'grid place-items-center max-lg:size-10 rounded px-1 py-1 text-[11px] transition-colors',
-                        isConfirming
-                          ? 'bg-destructive text-destructive-foreground font-medium px-1.5'
-                          : 'text-muted-foreground hover:text-destructive hover:bg-background/70',
-                      )}
-                    >
-                      {isConfirming ? '删?' : <Trash2 className="size-4 lg:size-3" />}
-                    </button>
-                  </div>
+                  <SessionActions
+                    session={s} saving={saving.has(key)}
+                    onPin={() => void changeFlag(s, { pinned: !s.pinnedAt })}
+                    onFavorite={() => void changeFlag(s, { favorite: !s.favorite })}
+                    onRename={() => { setEditingId(key); setEditValue(s.title); }}
+                    onDelete={() => void deleteSession(s)}
+                  />
                 </div>
               );
             })}
-          </div>
+          </section>
         ))}
       </div>
 
-      <div className="shrink-0 px-4 py-2 border-t border-border text-[11px] text-muted-foreground truncate" title={boot?.claude}>
+      <div className="sidebar-version shrink-0 px-4 py-2 border-t border-border text-[11px] text-muted-foreground truncate" title={boot?.claude}>
         {boot?.claudeVersion
           ? `Claude Code ${boot.claudeVersion.replace(' (Claude Code)', '')}`
           : '⚠ 未检测到 claude CLI'}

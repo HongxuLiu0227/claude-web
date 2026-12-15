@@ -20,10 +20,11 @@ function sseSend(chat, kind, data, excludePage) {
   }
 }
 
-/** 通知所有页面：转录目录有变化，该刷新会话列表了 */
-function broadcastSessionsChanged() {
+/** 标记变更只需刷新列表，其他事件仍按原有逻辑同步正文。 */
+function broadcastSessionsChanged({ listOnly = false } = {}) {
+  const payload = JSON.stringify({ k: 'sessions-changed', ...(listOnly && { listOnly: true }) });
   for (const ws of globalClients) {
-    try { ws.send('{"k":"sessions-changed"}'); } catch { globalClients.delete(ws); }
+    try { ws.send(payload); } catch { globalClients.delete(ws); }
   }
 }
 
