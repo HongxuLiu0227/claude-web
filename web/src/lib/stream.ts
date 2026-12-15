@@ -6,8 +6,9 @@
  *  - tool_result 按 tool_use_id 回写卡片（toolBlocks 全局索引，跨回合有效）
  */
 import { api, ApiError, wsUrl } from './api';
-import { getState, nextKey, setState, useStore } from './store';
-import type { Block, ImageAttachment, Msg } from './types';
+import { getState, nextKey, setState } from './store';
+import type { Block, Delivery, ImageAttachment, Msg, SendIssue } from './types';
+import { belongsTo, checkDelivery, ownsDraft, rejectDelivery, rememberSession, updateEpoch, userMessage } from './delivery';
 import { clearDeletedSession, persist, reloadOpenSession, scheduleRefreshSessions, setHint } from './sessions';
 
 /* 当前流式回合的元数据（高频变化，不进 store；渲染数据按帧合批快照，仅脏块换新引用） */
@@ -324,7 +325,7 @@ function finishTurn(res: Record<string, unknown> | null) {
   setState({ runningInfo: null, status: 'idle' });
   if (res) {
     if (typeof res.total_cost_usd === 'number') setState({ cost: res.total_cost_usd });
-    if (typeof res.session_id === 'string') setState({ sessionId: res.session_id });
+    if (typeof res.session_id === 'string') rememberSession(res.session_id);
     // 辅助模型可能排在主模型之前，不能按返回顺序决定上下文窗口。
     const usage = (res.modelUsage || {}) as Record<string, { contextWindow?: number }>;
     const { modelId, settings } = getState();
@@ -344,7 +345,7 @@ function handleEvent(d: Record<string, unknown>) {
 
   if (d.type === 'system') {
     if (d.subtype === 'init') {
-      if (typeof d.session_id === 'string') setState({ sessionId: d.session_id });
+      if (typeof d.session_id === 'string') rememberSession(d.session_id);
       if (typeof d.model === 'string' && d.model !== getState().modelId) {
         setState({ modelId: d.model, contextWindow: 0 });
       }
@@ -409,6 +410,13 @@ export function connectChatSSE(): Promise<void> {
           const busy = msg.status === 'running' || msg.status === 'starting';
           if (busy) activitySeq++;
           if (firstState && busy) recoverWhenIdle = true;
+          if (typeof msg.sessionId === 'string') rememberSession(msg.sessionId);
+          if (firstState && reconnecting) {
+            const current = getState();
+            for (const issue of current.sendIssues) {
+              if (issue.state === 'unknown' && belongsTo(issue, current)) void reconcile(issue);
+            }
+          }
           firstState = false;
           // 可能错过 result。先封口旧的流式块，再用转录恢复整轮内容。
           if (recoverWhenIdle && !busy && (turn || getState().runningInfo)) finishTurn(null);
@@ -416,7 +424,6 @@ export function connectChatSSE(): Promise<void> {
             status: (msg.status as 'idle') || 'idle',
             procAlive: typeof msg.procAlive === 'boolean' ? msg.procAlive : getState().procAlive,
             cost: typeof msg.cost === 'number' ? msg.cost : getState().cost,
-            sessionId: (msg.sessionId as string) ?? getState().sessionId,
             // null 表示尚无运行进程，保留本地默认值；用户显式选择过的模式也不覆盖，
             // 否则「生成中切 plan → 回合结束 → 旧状态回弹」会吞掉用户选择
             mode: msg.permissionMode && !getState().modeUserSet
@@ -484,92 +491,116 @@ export function connectChatSSE(): Promise<void> {
 /* ---- 发送 / 停止 ---- */
 export async function send(text: string, explicitImages?: ImageAttachment[]) {
   const st = getState();
-  if (st.pendingImages[st.chatId]) return;
-  const imgs = explicitImages ?? (st.draftImages[st.chatId] || []);
-  if ((!text.trim() && !imgs.length) || st.status === 'running' || st.status === 'starting') return;
-  if (!st.chatId || !st.cwd) { setState({ newChatOpen: true }); return; }
+  const restored = explicitImages ? undefined : st.sendIssues.find(m => ownsDraft(m, st) && m.text === text);
+  return submit(text, explicitImages ?? st.draftImages[st.chatId] ?? [], restored);
+}
 
-  /* 发送开始时固定目标与配置（快照）：await 期间切换会话也不能把消息改投到别处 */
-  const req = {
-    chatId: st.chatId,
-    pageId,
-    cwd: st.cwd,
-    text,
-    images: imgs.length ? imgs.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
-    sessionId: st.sessionId || undefined,
+export async function retryMessage(key: number) {
+  const st = getState();
+  const item = st.sendIssues.find(m => m.key === key);
+  if (!item || !belongsTo(item, st)) return;
+  if (item.state === 'unknown') return reconcile(item);
+  if (item.state === 'rejected') return submit(item.text, item.images, item);
+}
+
+async function reconcile(item: Delivery) {
+  const accepted = await checkDelivery(item);
+  const st = getState();
+  if (!accepted || !belongsTo(item, st)) return;
+  // 受理不代表生成结束。保留正在输出的回合，断线期间的内容由重连时的历史同步补齐。
+  if (accepted.sessionId && !st.sessionId) {
+    rememberSession(accepted.sessionId);
+    persist();
+  }
+  if (!es || esChatId !== st.chatId || es.readyState > WebSocket.OPEN) {
+    void connectChatSSE();
+  } else if (!st.messages.some(m => m.key === item.key)) {
+    void reloadOpenSession(true);
+  }
+}
+
+async function submit(text: string, images: ImageAttachment[], retry?: SendIssue) {
+  const st = getState();
+  const { chatId, cwd, sessionId } = st;
+  if (st.pendingImages[chatId] || (!text.trim() && !images.length)) return;
+  if (st.status === 'running' || st.status === 'starting') return;
+  if (!chatId || !cwd) { setState({ newChatOpen: true }); return; }
+  if (!st.boot?.deliveryEpoch) {
+    setHint(st.boot ? '服务端版本较旧，请更新并重启服务后刷新页面。' : '尚未取得服务端启动信息，请稍后重试。', true);
+    return;
+  }
+
+  // 只重用原文和图片。用户可以在重试前调整权限与模型，本次点击后固定配置。
+  const takeDraft = !retry || ownsDraft(retry, st);
+  const draftRev = takeDraft ? (st.draftRevs[chatId] || 0) + 1 : undefined;
+  const requestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  const deliveryEpoch = st.boot.deliveryEpoch;
+  const item: Delivery = {
+    key: nextKey(), chatId, cwd, sessionId, text, images, requestId, deliveryEpoch, draftRev,
+  };
+  const body = JSON.stringify({
+    chatId, pageId, requestId, deliveryEpoch, cwd, text,
+    images: images.length ? images.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
+    sessionId: sessionId || undefined,
     permissionMode: st.mode,
     model: st.settings.model,
     extraArgs: st.settings.extra,
-  };
-
-  // 与服务端的 JSON 请求体限制一致，计算 base64、UTF-8 文字和外层字段的总字节数。
-  // 在清空草稿和显示乐观气泡之前拒绝，直接复用序列化结果发送。
-  const body = JSON.stringify(req);
-  const limit = st.boot?.maxMessageBytes ?? 32 * 1024 * 1024;
+  });
+  const limit = st.boot.maxMessageBytes ?? 32 * 1024 * 1024;
   if (body.length > limit || (body.length * 3 > limit && new Blob([body]).size > limit)) {
     setHint(`消息编码后超过 ${limit / 1024 / 1024} MiB，请减少图片或缩短文字后重试。`, true);
     return;
   }
 
-  const userBlocks: Block[] = [
-    ...imgs.map((im): Block => ({ type: 'image', mediaType: im.mediaType, data: im.data })),
-    ...(text.trim() ? [{ type: 'text' as const, text }] : []),
-  ];
-  const userMsg: Msg = { key: nextKey(), role: 'user', blocks: userBlocks };
-  activitySeq++;
-  const rev0 = st.draftRevs[st.chatId] || 0; // 发送起点的草稿代际
-  useStore.setState((s) => ({
-    messages: [...s.messages, userMsg],
+  // 在第一个 await 之前移除旧入口，双击时第二次按 key 已经找不到这条失败记录。
+  const seq = ++activitySeq;
+  setState({
+    messages: [...st.messages, userMessage(item)],
     status: 'running',
     hint: { text: '', isErr: false },
-    drafts: { ...s.drafts, [st.chatId]: '' }, // 清空本会话草稿与图片（程序性，不 bump 代际）
-    draftImages: { ...s.draftImages, [st.chatId]: [] },
-  }));
+    ...(retry && { sendIssues: st.sendIssues.filter(m => m.key !== retry.key) }),
+    ...(draftRev !== undefined && {
+      drafts: { ...st.drafts, [chatId]: '' },
+      draftImages: { ...st.draftImages, [chatId]: [] },
+      draftRevs: { ...st.draftRevs, [chatId]: draftRev },
+    }),
+  });
   persist();
 
-  await connectChatSSE();
-
-  /* 撤回辅助：绑定到原会话和本次发送。
-   * - 原文与图片始终找回：草稿自发送起未被用户改动 → 还原进原会话草稿（跨会话也安全）；
-   *   用户已输入新内容/新图片 → 保留失败气泡（标记「未发送」供复制），绝不覆盖新输入
-   * - 已切走会话：不在新会话的视图/提示里制造任何痕迹 */
-  const rollback = (notice: string) => {
-    const draftUntouched = (getState().draftRevs[req.chatId] || 0) === rev0;
-    const sameChat = getState().chatId === req.chatId;
-    useStore.setState((s) => {
-      const patch: Partial<ReturnType<typeof getState>> = {};
-      if (draftUntouched) {
-        patch.drafts = { ...s.drafts, [req.chatId]: text };
-        patch.draftImages = { ...s.draftImages, [req.chatId]: imgs };
-        if (sameChat) patch.messages = s.messages.filter((m) => m.key !== userMsg.key);
-      } else if (sameChat) {
-        patch.messages = s.messages.map((m) => (m.key === userMsg.key ? { ...m, failed: true } : m));
-      }
-      return patch;
-    });
-    if (sameChat) appendNotice(notice, true);
+  // 仅撤销本次乐观的「生成中」，不打断其他页面启动的回合或后到的流式回复。
+  const release = () => {
+    const now = getState();
+    if (seq === activitySeq && now.chatId === chatId && now.status === 'running' && !now.runningInfo) {
+      setState({ status: 'idle' });
+    }
   };
-
-  if (getState().chatId !== req.chatId) {
-    // 等待连接期间切换了会话：不投送，原文还原
-    rollback('已切换会话，消息未发送，原文已还原到输入框');
+  try {
+    await connectChatSSE();
+  } catch {
+    release();
+    rejectDelivery(item, '连接失败，请检查网络后重试。');
     return;
   }
-
+  if (getState().chatId !== chatId) {
+    rejectDelivery(item, '连接期间切换了会话。');
+    return;
+  }
   try {
     await api('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
+      signal: AbortSignal.timeout(60000),
     });
   } catch (e) {
-    const err = e as ApiError;
-    rollback(err.status === 409 ? err.message : '发送失败：' + err.message);
-    if (err.status !== 409 && getState().chatId === req.chatId) {
-      // 409 是「服务端正忙」的明确拒绝，不影响进行中的回合；其他错误才置 error
-      finishTurn(null);
-      setState({ status: 'error' });
+    if (e instanceof ApiError && [400, 401, 403, 409, 413].includes(e.status)) {
+      updateEpoch(item, e.deliveryEpoch);
+      rejectDelivery(item, e.message);
+    } else {
+      // 请求超时、响应丢失和网关错误都可能发生在服务端受理之后。
+      await reconcile(item);
     }
+    release();
   }
 }
 

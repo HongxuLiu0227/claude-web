@@ -1,11 +1,12 @@
 'use strict';
-/* HTTP 层：Express 路由 + 静态服务 + 自检/启动。API 契约与旧版 server.js 完全一致：
+/* HTTP 层：Express 路由 + 静态服务 + 自检/启动。
  *   GET  /api/bootstrap         启动信息（claude 路径/版本/默认 cwd）
  *   GET  /api/sessions          历史会话列表
  *   GET  /api/session?id=       单个会话回放
  *   WS   /api/events            单个 chat 的事件流（WebSocket）
  *   WS   /api/sessions/events   全局列表变化通知（WebSocket）
- *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?}
+ *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?,requestId?,deliveryEpoch?}
+ *   POST /api/delivery          查投递回执并封存未到达的编号 {chatId,requestId,deliveryEpoch}
  *   POST /api/stop              interrupt 当前回合
  *   POST /api/close             关闭会话、杀子进程
  *   POST /api/pick-folder       系统目录选择对话框
@@ -36,6 +37,8 @@ const {
 } = require('./auth');
 const audit = require('./audit');
 const { startTunnel } = require('./tunnel');
+const { createDeliveryLedger } = require('./delivery');
+const deliveries = createDeliveryLedger();
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 
@@ -151,6 +154,7 @@ app.get('/api/bootstrap', async (req, res) => {
     platform: process.platform,
     remoteCap: REMOTE_CAP,
     maxMessageBytes: MAX_MESSAGE_BYTES,
+    deliveryEpoch: deliveries.epoch,
     cookieAuth: checkSession(parseCookies(req)[COOKIE_NAME]),
   });
 });
@@ -269,12 +273,41 @@ function handleUpgrade(req, socket, head) {
   socket.destroy();
 }
 
+// 新对话的正式会话 ID 在 CLI 的 init 事件到达后才能补全。回执不持有 chat 或进程。
+function receiptSession(result, chatId) {
+  if (result.status !== 'accepted') return null;
+  return result.sessionId ?? findChat(chatId)?.sessionId ?? null;
+}
+
+/* 此查询会封存尚未到达的请求，因此使用 POST。服务重启或回执过期时只能返回未知。 */
+app.post('/api/delivery', (req, res) => {
+  const result = deliveries.reserve(req.body || {});
+  if (result.status === 'invalid') return res.status(400).json({ error: '投递编号无效' });
+  res.json({
+    status: result.status === 'new' ? 'rejected' : result.status,
+    deliveryEpoch: deliveries.epoch,
+    sessionId: receiptSession(result, req.body.chatId),
+  });
+});
+
 /* --- 发送消息 ---
  * 准入原则：先构造本次请求并检查是否可接受，通过前不更新 chat 的权限/模型/额外参数。 */
 app.post('/api/chat', (req, res) => {
   const body = req.body || {};
   const chatId = body.chatId;
   if (typeof chatId !== 'string' || !chatId) return res.status(400).json({ error: 'missing chatId' });
+  // 兼容旧客户端。新请求在任何会话改动前去重，后续提前返回的 4xx 均保留拒绝回执。
+  let receipt;
+  if (body.requestId !== undefined || body.deliveryEpoch !== undefined) {
+    const result = deliveries.reserve(body);
+    if (result.status === 'invalid') return res.status(400).json({ error: '投递编号无效' });
+    if (result.status === 'accepted') return res.json({ ok: true, sessionId: receiptSession(result, chatId) });
+    if (result.status === 'unknown') {
+      return res.status(409).json({ error: '投递编号已过期，请核对会话后重试。', deliveryEpoch: deliveries.epoch });
+    }
+    if (result.status === 'rejected') return res.status(409).json({ error: '此投递编号已失效，本条消息未执行。' });
+    receipt = result.receipt;
+  }
   const imgCheck = normalizeImages(body.images);
   if (!imgCheck.ok) return res.status(400).json({ error: imgCheck.error });
   const text = String(body.text || '');
@@ -304,10 +337,18 @@ app.post('/api/chat', (req, res) => {
   }
   msg.cwd = targetCwd;
 
+  // submitMessage 同步执行，若意外抛错，不能把已经可能写入 stdin 的请求当作未发送。
+  if (receipt) receipt.status = 'unknown';
   const r = submitMessage(chat, msg);
   if (r && r.ok === false) {
+    if (receipt) receipt.status = 'rejected';
     audit('chat-rejected', { ip: clientIp(req), chatId, reason: r.reason });
     return res.status(409).json({ error: r.reason });
+  }
+  // 受理包含改配置后等待重启的消息，不代表 CLI 已经执行完毕。
+  if (receipt) {
+    receipt.status = 'accepted';
+    receipt.sessionId = chat.sessionId;
   }
   audit('chat', {
     ip: clientIp(req),

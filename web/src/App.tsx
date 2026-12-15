@@ -46,7 +46,6 @@ function boot() {
   }
 
   void loadSessions();
-  const globalEvents = connectGlobalEvents();
 
   /* 兜底轮询：WebSocket 推送之外，可见时每 60s 刷一次列表 */
   const poll = setInterval(() => {
@@ -58,7 +57,6 @@ function boot() {
   return () => {
     clearInterval(poll);
     window.removeEventListener('beforeunload', onUnload);
-    globalEvents.close();
     closeChatSSE();
   };
 }
@@ -93,8 +91,14 @@ function trackViewport() {
 
 function AppContent() {
   const [scrollSlot, setScrollSlot] = useState<HTMLDivElement | null>(null);
+  const loginRequired = useStore(s => s.loginRequired);
   useLayoutEffect(trackViewport, []);
   useEffect(boot, []);
+  useEffect(() => {
+    if (loginRequired) return;
+    const globalEvents = connectGlobalEvents();
+    return () => globalEvents.close();
+  }, [loginRequired]);
 
   return (
     <div className="h-full flex text-foreground bg-background">

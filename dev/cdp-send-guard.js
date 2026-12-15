@@ -4,6 +4,7 @@
  *  T7 生成中真正断开 WS 并错过 result → 重连从转录恢复，不重发、不丢草稿
  *  T8 历史刷新晚于会话切换 → 正文和 Token 用量不串台
  *  T9 释放响应晚于会话切换 → 不打断新会话的流式输出
+ *  T10–T15 图文重试、响应丢失、离线核对、会话隔离与重新登录
  *
  * 用 __cw 调试钩子精确控制时序（比赌网络往返可靠）；
  * 用 mock 进程记录断言消息是否真实进入进程。
@@ -48,6 +49,7 @@ const check = (name, ok, detail = '') => {
     env: {
       ...process.env,
       HOME: TMP, USERPROFILE: TMP, // 审计、标题等数据也只写到测试目录
+      CLAUDE_WEB_PASSWORD: 'retry-fixture',
       CLAUDE_EXE: path.join(ROOT, 'dev', 'mock-claude.js'),
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
@@ -246,11 +248,12 @@ const check = (name, ok, detail = '') => {
     })()`);
     if (!(await waitStatus('生成中', 10000))) throw new Error('T6 未进入生成中');
 
-    // 模拟多标签页状态失同步：本地以为空闲，服务端实际在忙 → 后到者被 409。
-    // 注意：两个发送的 POST 到达顺序不确定（第一个要等新建 EventSource 连接，
-    // 第二个复用已有连接反而可能先出网）——所以断言「恰好一条被拒」而不是指定谁被拒。
+    // 等第一条确实进入 mock，再模拟本地状态过期、服务端仍在忙。
+    await waitFor(() => mockMsgs().includes('T6-第一条'), 'T6 第一条送达');
+    await waitFor("window.__fetches.some(f => f.body === 'T6-第一条' && f.status === 200)", 'T6 首条请求获受理');
     await evaluate(`window.__cw.useStore.setState({ status: 'idle' }); window.__cw.send('T6-第二条'); 'ok'`);
-    await sleep(1500);
+    const retry = `document.querySelector('button[title="重新发送"]')`;
+    await waitFor(`!!${retry}`, 'T6 拒绝后显示重试按钮');
     const fetches = JSON.parse(await evaluate(`JSON.stringify(window.__fetches)`));
     console.log('  (fetch 记录:', JSON.stringify(fetches), ')');
     const f1 = fetches.find((f) => f.body === 'T6-第一条');
@@ -262,10 +265,13 @@ const check = (name, ok, detail = '') => {
     check('T6 被拒消息未进入进程', !mockMsgs().includes(rejected), '');
     check('T6 提示包含服务端原因', await evaluate(`document.body.innerText.includes('正在生成中')`));
 
-    // 等第一轮结束后点发送重发原文
+    // 等第一轮结束后，从失败提示一键重发已还原的草稿。
+    await waitFor('window.__cw.useStore.getState().cost > 0', 'T6 首轮收到 result');
     if (!(await waitStatus('空闲', 20000))) throw new Error('T6 第一轮未完成');
-    await click(`[...document.querySelectorAll('button')].find(x => x.title === '发送')`);
+    await click(retry);
+    await waitFor(() => mockMsgs().includes(rejected), 'T6 重试到达 mock');
     if (!(await waitStatus('空闲', 20000))) throw new Error('T6 重发未完成');
+    check('T6 重试成功后清空原草稿和重试按钮', (await draftValue()) === '' && await evaluate(`!${retry}`));
     const finalMsgs = mockMsgs();
     check('T6 被拒消息重发后恰好执行一次', finalMsgs.filter((t) => t === rejected).length === 1, finalMsgs.join('|'));
     check('T6 两条消息最终各执行一次', finalMsgs.filter((t) => t === 'T6-第一条').length === 1
@@ -282,13 +288,8 @@ const check = (name, ok, detail = '') => {
       [...document.querySelectorAll('button')].find(x => x.title === '发送').click();
       return 'ok';
     })()`);
-    // 等第一条真正到达服务端进程（mock 日志为准，不用 UI 状态赌时序），再发第二条——
-    // 否则第二条可能因复用已连接的 SSE 先出网，反而先被受理（与 T6 同样的竞速反转）
-    {
-      const t0 = Date.now();
-      while (!mockMsgs().includes('T6B-占住') && Date.now() - t0 < 10000) await sleep(200);
-      if (!mockMsgs().includes('T6B-占住')) throw new Error('T6b 第一条未到达服务端');
-    }
+    await waitFor(() => mockMsgs().includes('T6B-占住'), 'T6b 第一条送达');
+    await waitFor("window.__fetches.some(f => f.body === 'T6B-占住' && f.status === 200)", 'T6b 首条请求获受理');
 
     // 同一个同步任务：发出会被 409 的消息 + 立即在输入框输入新草稿
     await evaluate(`(() => {
@@ -434,6 +435,10 @@ const check = (name, ok, detail = '') => {
     check('T9 A 的释放响应不结束 B 的回合', live.running);
     check('T9 B 的正文保持流式追加状态', live.streaming);
     check('T9 B 不显示 A 的释放提示', live.hint === '', live.hint);
+
+    await require('./retry-checks')({
+      evaluate, waitFor, check, click, newChat, openHistory, draftValue, mockMsgs, appendHistory, send_,
+    });
 
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
     check('无 JS 异常', jsErrors.length === 0);

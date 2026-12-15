@@ -1,8 +1,10 @@
-/* 登录弹窗：远程访问时输入密码换会话 Cookie。
- * 登录成功直接刷新页面（所有连接带 Cookie 重建，最干净）。 */
+/* 初次登录重新初始化页面，使用中登录过期则保留画面和待发图文。 */
 import { useState } from 'react';
-import { clearToken } from '@/lib/api';
-import { setState, useStore } from '@/lib/store';
+import { api, clearToken } from '@/lib/api';
+import { getState, setState, useStore } from '@/lib/store';
+import { loadSessions } from '@/lib/sessions';
+import { connectChatSSE } from '@/lib/stream';
+import type { BootInfo } from '@/lib/types';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription,
 } from '@/components/ui/dialog';
@@ -27,7 +29,15 @@ export function LoginDialog() {
       });
       if (res.ok) {
         clearToken();
-        window.location.reload();
+        setPassword('');
+        if (!getState().boot) {
+          window.location.reload();
+          return;
+        }
+        const boot = await api<BootInfo>('/api/bootstrap');
+        setState({ boot, loginRequired: false });
+        void loadSessions();
+        if (getState().chatId) void connectChatSSE();
         return;
       }
       const j = (await res.json().catch(() => ({}))) as { error?: string };

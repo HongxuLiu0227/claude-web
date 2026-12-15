@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { BootInfo, ImageAttachment, Msg, SessionMeta, Status } from './types';
+import type { BootInfo, ImageAttachment, Msg, SendIssue, SessionMeta, Status } from './types';
 
 /* localStorage 封装：键统一 cw. 前缀，与老版本一致，用户数据不丢 */
 export const LS = {
@@ -43,6 +43,7 @@ interface Store {
   sessionsLoaded: boolean;
   search: string;
   messages: Msg[];
+  sendIssues: SendIssue[];
   histSig: string;
   hint: { text: string; isErr: boolean };
   sidebarOpen: boolean;
@@ -82,6 +83,7 @@ export const useStore = create<Store>(() => {
     sessionsLoaded: false,
     search: '',
     messages: [],
+    sendIssues: [],
     histSig: '',
     hint: { text: '', isErr: false },
     sidebarOpen: false,

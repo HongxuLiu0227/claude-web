@@ -129,8 +129,8 @@ export async function reloadOpenSession(recover = false) {
       return JSON.stringify(rest);
     };
     while (i < old.length && i < items.length && strip(old[i]) === strip(items[i])) i++;
-    // 转录不包含本页未发送的消息和本地错误提示，不能在补拉时丢弃。
-    const local = old.slice(i).filter(m => m.failed || (m.role === 'system' && m.isError && !m.ts));
+    // 未发送的消息单独保存在 sendIssues；这里仅保留本地错误提示。
+    const local = old.slice(i).filter(m => m.role === 'system' && m.isError && !m.ts);
     setState({
       histSig: sig,
       recordKey: data.recordKey ?? st.recordKey,
@@ -201,8 +201,9 @@ export async function renameSession({ id, recordKey }: SessionMeta, title: strin
 export function clearDeletedSession(id: string) {
   const st = getState();
   const sessions = st.sessions.filter((s) => s.id !== id);
+  const sendIssues = st.sendIssues.filter(m => m.sessionId !== id && m.chatId !== 's:' + id);
   if (st.sessionId !== id && st.chatId !== 's:' + id) {
-    setState({ sessions });
+    setState({ sessions, sendIssues });
     return;
   }
   openSeq++;
@@ -210,7 +211,7 @@ export function clearDeletedSession(id: string) {
   setState({
     chatId: '', cwd: '', sessionId: null, recordKey: undefined, modelId: '',
     cost: 0, contextTokens: 0, contextWindow: 0, status: 'idle', procAlive: false,
-    runningInfo: null, messages: [], histSig: '', sessions,
+    runningInfo: null, messages: [], histSig: '', sessions, sendIssues,
     hint: { text: '会话已删除', isErr: false },
   });
   persist();

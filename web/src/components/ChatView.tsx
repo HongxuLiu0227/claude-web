@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, FolderOpen } from 'lucide-react';
 import { Virtuoso } from 'react-virtuoso';
 import { setState, useStore } from '@/lib/store';
+import { belongsTo } from '@/lib/delivery';
 import type { Msg } from '@/lib/types';
 import { MessageItem } from './MessageItem';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -10,13 +11,29 @@ import { ErrorBoundary } from './ErrorBoundary';
 type ScrollSlot = { scrollSlot: HTMLDivElement | null };
 
 export function ChatView({ scrollSlot }: ScrollSlot) {
-  const messages = useStore((s) => s.messages);
-  const running = useStore((s) => s.runningInfo !== null);
+  const history = useStore((s) => s.messages);
+  const issues = useStore((s) => s.sendIssues);
+  const liveKey = useStore((s) => s.runningInfo ? s.messages.at(-1)?.key : undefined);
   const chatId = useStore((s) => s.chatId);
+  const cwd = useStore((s) => s.cwd);
+  const sessionId = useStore((s) => s.sessionId);
+  const messages = useMemo(() => {
+    const local = issues.filter(m => belongsTo(m, { chatId, sessionId, cwd }));
+    if (!local.length) return history;
+    const list = [...history];
+    for (const issue of local) {
+      const i = list.findIndex(m => m.key === issue.key);
+      if (i >= 0) list[i] = { ...list[i], issue };
+      else if (issue.state === 'rejected') list.push({ key: issue.key, role: 'user', issue });
+      // 历史记录可能已包含这条消息，不能按相同的文字猜测结果或再显示一个用户气泡。
+      else list.push({ key: issue.key, role: 'system', issue });
+    }
+    return list;
+  }, [history, issues, chatId, sessionId, cwd]);
 
   if (!messages.length) return <EmptyState hasChat={!!chatId} />;
   // 切换会话时同时重置列表位置和按钮。同一会话流式更新时保留阅读位置。
-  return <MessageList key={chatId} messages={messages} running={running} scrollSlot={scrollSlot} />;
+  return <MessageList key={chatId} messages={messages} liveKey={liveKey} scrollSlot={scrollSlot} />;
 }
 
 function useBottomFollow() {
@@ -69,7 +86,7 @@ function useBottomFollow() {
   return { scrollerRef, onHeightChange, atBottom, jump: () => sync(true) };
 }
 
-function MessageList({ messages, running, scrollSlot }: ScrollSlot & { messages: Msg[]; running: boolean }) {
+function MessageList({ messages, liveKey, scrollSlot }: ScrollSlot & { messages: Msg[]; liveKey?: number }) {
   const { scrollerRef, onHeightChange, atBottom, jump } = useBottomFollow();
   return (
     <>
@@ -78,9 +95,9 @@ function MessageList({ messages, running, scrollSlot }: ScrollSlot & { messages:
         className="h-full overscroll-contain"
         data={messages}
         totalListHeightChanged={onHeightChange}
-        itemContent={(index, msg) => (
+        itemContent={(_, msg) => (
           <ErrorBoundary key={msg.key} message="这条消息暂时无法显示，其他消息和输入框仍可使用。">
-            <MessageItem msg={msg} live={running && index === messages.length - 1} />
+            <MessageItem msg={msg} live={liveKey === msg.key} />
           </ErrorBoundary>
         )}
       />
