@@ -8,6 +8,7 @@ import 'react-diff-view/style/index.css';
 import type { Block } from '@/lib/types';
 import { useStore } from '@/lib/store';
 import { cn } from '@/lib/utils';
+import { CopyButton } from './CopyButton';
 
 type ToolBlock = Extract<Block, { type: 'tool_use' }>;
 
@@ -36,6 +37,7 @@ function summary(input: unknown): string {
 const MAX_OUTPUT = 6000;
 
 function prettyJson(v: unknown): string {
+  if (v === undefined) return '';
   if (typeof v === 'string') return v;
   try {
     return JSON.stringify(v, null, 2);
@@ -117,13 +119,16 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
   const stateLabel =
     state === 'err' ? '✕ 失败' : state === 'done' ? '✓ 完成' : state === 'waiting' ? '等待审批' : '执行中…';
 
-  const patches = typeof block.input === 'object' && block.input !== null
+  const command = block.name === 'Bash' && block.input && typeof block.input === 'object'
+    && 'command' in block.input && typeof block.input.command === 'string' ? block.input.command : '';
+  const patches = open && typeof block.input === 'object' && block.input !== null
     ? buildPatches(block.name, block.input)
     : [];
   const showDiff = patches.length > 0;
+  const input = open ? prettyJson(block.input) : '';
   const rawInput = (
     <pre className="font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all text-foreground/90">
-      {prettyJson(block.input)}
+      {input}
     </pre>
   );
 
@@ -133,33 +138,39 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
 
   return (
     <div className="my-2 rounded-xl border border-border bg-card text-sm overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-accent/50 transition-colors"
-      >
-        <span className={cn('text-muted-foreground transition-transform', open && 'rotate-90')}>▸</span>
-        <span className="max-w-[45%] truncate font-mono text-xs px-1.5 py-0.5 rounded bg-primary/15 text-primary">
-          {block.name || 'tool'}
-        </span>
-        <span className="flex-1 truncate text-muted-foreground text-xs">
-          {summary(block.input)}
-        </span>
-        <span className={cn(
-          'text-xs shrink-0',
-          state === 'done' && 'text-green',
-          state === 'waiting' && 'text-amber',
-          state === 'err' && 'text-destructive',
-          state === 'running' && 'text-muted-foreground animate-pulse',
-        )}>
-          {stateLabel}
-        </span>
-      </button>
+      <div className="flex items-center">
+        <button
+          type="button" aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="min-w-0 flex-1 flex items-center gap-2 px-3 py-2 max-md:min-h-11 text-left hover:bg-accent/50 transition-colors"
+        >
+          <span className={cn('text-muted-foreground transition-transform', open && 'rotate-90')}>▸</span>
+          <span className="max-w-[45%] truncate font-mono text-xs px-1.5 py-0.5 rounded bg-primary/15 text-primary">
+            {block.name || 'tool'}
+          </span>
+          <span className="flex-1 truncate text-muted-foreground text-xs">
+            {summary(block.input)}
+          </span>
+          <span className={cn(
+            'text-xs shrink-0',
+            state === 'done' && 'text-green',
+            state === 'waiting' && 'text-amber',
+            state === 'err' && 'text-destructive',
+            state === 'running' && 'text-muted-foreground animate-pulse',
+          )}>
+            {stateLabel}
+          </span>
+        </button>
+        {command && <div className="pr-1"><CopyButton label="复制命令" caption="复制命令" text={command} /></div>}
+      </div>
 
       {open && (
         <div className="border-t border-border px-3 py-2 space-y-3">
           <div>
-            <div className="text-xs text-muted-foreground mb-1">输入</div>
+            <div className="flex items-center justify-between text-xs text-muted-foreground mb-1">
+              输入
+              <CopyButton label="复制输入" caption="复制参数" text={input} />
+            </div>
             {showDiff ? (
               patches.map((p, i) => (
                 <DiffView
@@ -180,7 +191,10 @@ export function ToolCard({ block, pending }: { block: ToolBlock; pending: boolea
           </div>
           {hasResult && (
             <div>
-              <div className="text-xs text-muted-foreground mb-1">输出</div>
+              <div className="flex items-center justify-between text-xs text-muted-foreground mb-1">
+                输出
+                <CopyButton label="复制输出" caption={output.length > MAX_OUTPUT ? '复制全部输出' : '复制输出'} text={output} />
+              </div>
               <pre className={cn(
                 'font-mono text-xs max-h-[300px] overflow-auto whitespace-pre-wrap break-all',
                 block.isError ? 'text-destructive' : 'text-foreground/90',

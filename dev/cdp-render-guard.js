@@ -121,8 +121,9 @@ server.on('upgrade', (req, socket, head) => {
     tool('empty', 'Write', { file_path: 'empty.txt', content: '' }),
     tool('changed', 'Edit', { file_path: 'changed.txt', old_string: 'before', new_string: 'after' }),
   ] }]);
-  await waitFor(() => evaluate("document.querySelectorAll('.my-2.rounded-xl button').length === 3"), '工具卡片');
-  await evaluate("document.querySelectorAll('.my-2.rounded-xl button').forEach(b => b.click()); true");
+  const toolToggles = "document.querySelectorAll('main [data-virtuoso-scroller] button[aria-expanded]')";
+  await waitFor(() => evaluate(`${toolToggles}.length === 3`), '工具卡片');
+  await evaluate(`${toolToggles}.forEach(b => b.click()); true`);
   await waitFor(() => evaluate("[...document.querySelectorAll('pre')].some(p => p.textContent.includes('old_string'))"), '原始输入回退');
   const normal = await evaluate(`({
     inputs: [...document.querySelectorAll('pre')].map(p => p.textContent),
@@ -136,6 +137,8 @@ server.on('upgrade', (req, socket, head) => {
   assert(normal.editor && normal.alerts === 0);
   assert.equal(uncaught.length, 0);
   console.log('✅ 同文 Edit / 空 Write 回退原始 JSON，正常 Edit 仍显示 diff，页面无异常');
+
+  await require('./copy-browser-checks')({ cdp, evaluate, waitFor, setMessages });
 
   // 故意提供无法渲染的消息，验证错误只影响该消息而不清空整个页面。
   await setMessages([

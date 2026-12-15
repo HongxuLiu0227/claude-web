@@ -3,11 +3,11 @@
 import { useEffect, useState } from 'react';
 import { getHighlighter, normLang, shikiTheme } from '@/lib/shiki';
 import { useStore } from '@/lib/store';
+import { CopyButton } from './CopyButton';
 
 export function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const theme = useStore((s) => s.theme);
   const [html, setHtml] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -22,19 +22,11 @@ export function CodeBlock({ lang, code }: { lang: string; code: string }) {
     return () => { alive = false; };
   }, [code, lang, theme]);
 
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(code); } catch { /* ignore */ }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
-  };
-
   return (
     <div className="code">
       <div className="code-head">
-        <span>{lang || 'text'}</span>
-        <button type="button" className="code-copy" onClick={copy}>
-          {copied ? '已复制' : '复制'}
-        </button>
+        <span className="truncate">{lang || 'text'}</span>
+        <CopyButton label="复制代码" caption="复制" text={code} />
       </div>
       {html
         ? <div dangerouslySetInnerHTML={{ __html: html }} />
