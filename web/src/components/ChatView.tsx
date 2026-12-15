@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, FolderOpen } from 'lucide-react';
-import { Virtuoso } from 'react-virtuoso';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { setState, useStore } from '@/lib/store';
 import { belongsTo } from '@/lib/delivery';
 import type { Msg } from '@/lib/types';
@@ -17,6 +17,7 @@ export function ChatView({ scrollSlot }: ScrollSlot) {
   const chatId = useStore((s) => s.chatId);
   const cwd = useStore((s) => s.cwd);
   const sessionId = useStore((s) => s.sessionId);
+  const target = useStore(s => s.searchTarget);
   const messages = useMemo(() => {
     const local = issues.filter(m => belongsTo(m, { chatId, sessionId, cwd }));
     if (!local.length) return history;
@@ -33,10 +34,11 @@ export function ChatView({ scrollSlot }: ScrollSlot) {
 
   if (!messages.length) return <EmptyState hasChat={!!chatId} />;
   // 切换会话时同时重置列表位置和按钮。同一会话流式更新时保留阅读位置。
-  return <MessageList key={chatId} messages={messages} liveKey={liveKey} scrollSlot={scrollSlot} />;
+  return <MessageList key={chatId + ':' + (target?.jump ?? '')} messages={messages}
+    target={target} liveKey={liveKey} scrollSlot={scrollSlot} />;
 }
 
-function useBottomFollow() {
+function useBottomFollow(locating: boolean) {
   const [element, setElement] = useState<HTMLElement | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const scrollerRef = useCallback((node: HTMLElement | Window | null) => {
@@ -44,8 +46,8 @@ function useBottomFollow() {
   }, []);
   // 记住上一次贴底的位置。内容增长只会增大 scrollHeight，用户上翻则会减小 scrollTop。
   // 读取实际位置能捕获本帧已上翻、scroll 事件尚未到达的情况。
-  const pinnedTop = useRef<number | null>(0);
-  const sync = useCallback((force = false) => {
+  const pinnedTop = useRef<number | null>(locating ? null : 0);
+  const sync = useCallback((force = false, scrolled = false) => {
     if (!element) return;
     const top = element.scrollTop;
     const end = Math.max(0, element.scrollHeight - element.clientHeight);
@@ -54,7 +56,8 @@ function useBottomFollow() {
       pinnedTop.current = end;
       setAtBottom(true);
     } else if (end - top <= 6) {
-      pinnedTop.current = top;
+      // 虚拟列表初次测量时总高度可能为零。定位过程中不能因此恢复贴底。
+      if (scrolled && end > 0) pinnedTop.current = top;
       setAtBottom(true);
     } else {
       pinnedTop.current = null;
@@ -74,7 +77,7 @@ function useBottomFollow() {
     if (!element) return;
     const observer = new ResizeObserver(onHeightChange);
     observer.observe(element);
-    const onScroll = () => sync();
+    const onScroll = () => sync(false, true);
     element.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       observer.disconnect();
@@ -86,18 +89,43 @@ function useBottomFollow() {
   return { scrollerRef, onHeightChange, atBottom, jump: () => sync(true) };
 }
 
-function MessageList({ messages, liveKey, scrollSlot }: ScrollSlot & { messages: Msg[]; liveKey?: number }) {
-  const { scrollerRef, onHeightChange, atBottom, jump } = useBottomFollow();
+interface ListProps extends ScrollSlot {
+  messages: Msg[];
+  liveKey?: number;
+  target?: { key: number; match: string };
+}
+
+function MessageList({ messages, liveKey, scrollSlot, target }: ListProps) {
+  const [index] = useState(() => target ? messages.findIndex(m => m.key === target.key) : -1);
+  const { scrollerRef, onHeightChange, atBottom, jump } = useBottomFollow(index >= 0);
+  const located = useRef(false);
+  const list = useRef<VirtuosoHandle>(null);
+  const [returned, setReturned] = useState(false);
+  const returnToBottom = () => {
+    if (target && !returned) {
+      // 保留测量好的行高，长回复不能靠重新挂载列表来猜测底部的位置。
+      located.current = true;
+      setReturned(true);
+      list.current?.scrollToIndex({ index: 'LAST', align: 'end' });
+    }
+    jump();
+  };
   return (
     <>
       <Virtuoso
+        ref={list}
         scrollerRef={scrollerRef}
         className="h-full overscroll-contain"
         data={messages}
+        initialTopMostItemIndex={index < 0 ? undefined : { index, align: 'start' }}
         totalListHeightChanged={onHeightChange}
         itemContent={(_, msg) => (
           <ErrorBoundary key={msg.key} message="这条消息暂时无法显示，其他消息和输入框仍可使用。">
-            <MessageItem msg={msg} live={liveKey === msg.key} />
+            {!returned && target?.key === msg.key ? (
+              <SearchTarget match={target.match} located={located}>
+                <MessageItem msg={msg} live={liveKey === msg.key} />
+              </SearchTarget>
+            ) : <MessageItem msg={msg} live={liveKey === msg.key} />}
           </ErrorBoundary>
         )}
       />
@@ -105,7 +133,7 @@ function MessageList({ messages, liveKey, scrollSlot }: ScrollSlot & { messages:
       {!atBottom && scrollSlot && createPortal(
         <button
           type="button" title="回到底部" aria-label="回到底部"
-          onClick={jump}
+          onClick={returnToBottom}
           className="return-to-bottom flex h-7 max-md:h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs text-primary hover:bg-accent"
         >
           <ArrowDown size={16} /> <span>回到底部</span>
@@ -114,6 +142,62 @@ function MessageList({ messages, liveKey, scrollSlot }: ScrollSlot & { messages:
       )}
     </>
   );
+}
+
+// Markdown 和代码高亮可能把关键词拆到多个文本节点。Range 不改写 React 管理的 DOM。
+function findMatch(root: HTMLElement, match: string) {
+  for (const block of root.querySelectorAll('.md')) {
+    const start = block.textContent.indexOf(match);
+    if (start < 0) continue;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let pos = 0;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const end = pos + (node as Text).length;
+      if (pos <= start && start < end) range.setStart(node, start - pos);
+      if (start + match.length <= end) {
+        range.setEnd(node, start + match.length - pos);
+        return range;
+      }
+      pos = end;
+    }
+  }
+}
+
+function SearchTarget({ match, located, children }: { match: string; located: RefObject<boolean>; children: ReactNode }) {
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = root.current!;
+    const scroller = el.closest<HTMLElement>('[data-virtuoso-scroller]');
+    let frame = 0;
+    function highlight() {
+      const range = findMatch(el, match);
+      if (range && CSS.highlights) CSS.highlights.set('search-match', new Highlight(range));
+      if (located.current || !scroller) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(function locate() {
+        // Virtuoso 会先隐藏列表测量高度，过早滚动会被它的初始定位覆盖。
+        if (getComputedStyle(el).visibility === 'hidden') {
+          frame = requestAnimationFrame(locate);
+          return;
+        }
+        located.current = true;
+        // 单条长回复可能超过一屏，只在第一次定位时向下移动到命中的段落。
+        if (!range || !scroller || el.offsetHeight <= scroller.clientHeight) return;
+        const top = range.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+        if (top > scroller.clientHeight - 48) scroller.scrollTop += top - scroller.clientHeight / 3;
+      });
+    }
+    highlight();
+    const observer = new MutationObserver(highlight);
+    observer.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      CSS.highlights?.delete('search-match');
+    };
+  }, [match, located]);
+  return <div ref={root} data-search-target="" className="bg-primary/10 shadow-[inset_3px_0_var(--primary)]">{children}</div>;
 }
 
 function EmptyState({ hasChat }: { hasChat: boolean }) {

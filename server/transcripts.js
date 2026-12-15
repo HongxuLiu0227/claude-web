@@ -88,20 +88,24 @@ function consumeMetaLines(meta, text) {
     if (!line || line[0] !== '{') continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
-    if (o.sessionId && !meta.sessionId) meta.sessionId = o.sessionId;
-    if (o.cwd && !meta.cwd) meta.cwd = o.cwd;
-    if (o.type === 'ai-title' && o.aiTitle) meta.title = o.aiTitle;
-    if (o.type === 'assistant') {
-      meta.msgs++;
-      if (o.message && o.message.model) meta.model = o.message.model;
-    }
-    if (o.type === 'user' && !o.isMeta && !meta.firstUser) {
-      const c = o.message && o.message.content;
-      const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.find((b) => b && b.type === 'text')?.text : '');
-      const clean = (t || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-      if (clean) meta.firstUser = clean.slice(0, 120);
-      else if (Array.isArray(c) && c.some((b) => b && b.type === 'image')) meta.firstUser = '[图片]';
-    }
+    consumeMetaRecord(meta, o);
+  }
+}
+
+function consumeMetaRecord(meta, o) {
+  if (o.sessionId && !meta.sessionId) meta.sessionId = o.sessionId;
+  if (o.cwd && !meta.cwd) meta.cwd = o.cwd;
+  if (o.type === 'ai-title' && typeof o.aiTitle === 'string' && o.aiTitle) meta.title = o.aiTitle;
+  if (o.type === 'assistant') {
+    meta.msgs++;
+    if (o.message && o.message.model) meta.model = o.message.model;
+  }
+  if (o.type === 'user' && !o.isMeta && !o.isSidechain && !meta.firstUser) {
+    const c = o.message && o.message.content;
+    const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.find((b) => b && b.type === 'text')?.text : '');
+    const clean = typeof t === 'string' ? t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+    if (clean) meta.firstUser = clean.slice(0, 120);
+    else if (Array.isArray(c) && c.some((b) => b && b.type === 'image')) meta.firstUser = '[图片]';
   }
 }
 
@@ -186,17 +190,12 @@ function parseTranscriptMeta(file, st) {
   return meta;
 }
 
-/** 列出所有项目下的会话（按更新时间倒序） */
-function scanSessions() {
+/** 列表与搜索共用记录标识和同名检测。内部文件路径不进入 API 响应。 */
+function listTranscriptFiles() {
   const out = [];
-  const seen = new Set();
   const byId = new Map();
-  const customTitles = loadCustomTitles();
   let dirs = [];
-  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch {
-    scanCache.clear();
-    return out;
-  }
+  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return out; }
 
   for (const d of dirs) {
     if (!d.isDirectory()) continue;
@@ -207,39 +206,50 @@ function scanSessions() {
       if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
       const file = path.join(dir, f.name);
       let st;
-      try { st = fs.statSync(file); } catch { continue; }
-      if (!st.size) continue;
-      seen.add(file);
-      const meta = parseTranscriptMeta(file, st);
+      try { st = fs.lstatSync(file); } catch { continue; }
+      if (!st.isFile() || !st.size) continue;
       const id = path.basename(file, '.jsonl');
-      const customTitle = customTitles[id] || null;
-      const row = {
-        id, recordKey: recordKey(file, st),
-        cwd: meta.cwd || '',
-        title: customTitle || meta.title || meta.firstUser || '(无标题)',
-        ...(customTitle ? { customTitle } : {}),
-        mtime: st.mtimeMs,
-        size: st.size,
-        msgs: meta.msgs,
-        model: meta.model,
-      };
-      if (meta.sessionId !== id) row.conflict = '文件名与记录中的会话 ID 不一致';
+      const row = { id, recordKey: recordKey(file, st), file, st };
       const other = byId.get(id);
       if (other) row.conflict = other.conflict = '多个项目中存在同 ID 会话';
       byId.set(id, row);
       out.push(row);
     }
   }
+  return out.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+}
+
+/** 列出所有项目下的会话（按更新时间倒序） */
+function scanSessions() {
+  const seen = new Set();
+  const customTitles = loadCustomTitles();
+  const out = listTranscriptFiles().map(({ id, recordKey, file, st, conflict }) => {
+    seen.add(file);
+    const meta = parseTranscriptMeta(file, st);
+    const customTitle = customTitles[id] || null;
+    const row = {
+      id, recordKey,
+      cwd: meta.cwd || '',
+      title: customTitle || meta.title || meta.firstUser || '(无标题)',
+      ...(customTitle ? { customTitle } : {}),
+      mtime: st.mtimeMs,
+      size: st.size,
+      msgs: meta.msgs,
+      model: meta.model,
+    };
+    if (meta.sessionId !== id) row.conflict = '文件名与记录中的会话 ID 不一致';
+    if (conflict) row.conflict = conflict;
+    return row;
+  });
   // 回收磁盘上已删除会话的缓存条目，避免常驻进程内存只增不减
   for (const file of scanCache.keys()) {
     if (!seen.has(file)) scanCache.delete(file);
   }
-  out.sort((a, b) => b.mtime - a.mtime);
   return out;
 }
 
 /** 单次遍历转录内容：抽出前端渲染条目、工作目录、最新模型与最新一轮上下文 token 水位 */
-function parseTranscriptDetail(raw) {
+function parseTranscriptDetail(lines, searchMeta) {
   const items = [];
   const toolIndex = new Map();
   let lastAssistantId = null;
@@ -247,12 +257,14 @@ function parseTranscriptDetail(raw) {
   let model = null;
   let contextTokens = 0;
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of lines) {
     if (!line || line[0] !== '{') continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
+    // 搜索在同一次遍历中提取标题，复用下面的消息合并与过滤规则，确保定位下标一致。
+    if (searchMeta) consumeMetaRecord(searchMeta, o);
     if (!cwd && typeof o.cwd === 'string' && o.cwd) cwd = o.cwd;
-    if (o.isSidechain) continue;
+    if (o.isSidechain || (o.isMeta && o.type === 'assistant')) continue;
     const ts = o.timestamp || null;
 
     if (o.type === 'user') {
@@ -274,17 +286,17 @@ function parseTranscriptDetail(raw) {
         if (!b) continue;
         if (b.type === 'tool_result') {
           const blk = toolIndex.get(b.tool_use_id);
-          const text = contentToText(b.content);
+          const text = searchMeta && blk ? '' : contentToText(b.content);
           if (blk) { blk.result = text; blk.isError = !!b.is_error; }
           else if (text.trim()) items.push({ role: 'system', text: '工具输出：' + text.slice(0, 400) });
         } else if (b.type === 'image' && b.source && b.source.type === 'base64') {
           const mediaType = String(b.source.media_type || '').toLowerCase();
           const data = typeof b.source.data === 'string' ? b.source.data.replace(/[\r\n\s]+/g, '') : '';
           if (SAFE_IMAGE_TYPES.has(mediaType) && data && /^[A-Za-z0-9+/=]+$/.test(data)) {
-            blocks.push({ type: 'image', mediaType, data });
+            blocks.push({ type: 'image', mediaType, data: searchMeta ? '' : data });
           }
         } else if (b.type === 'text') {
-          if (b.text && b.text.trim()) texts.push(b.text);
+          if (typeof b.text === 'string' && b.text.trim()) texts.push(b.text);
         }
       }
       if (texts.length) blocks.push({ type: 'text', text: texts.join('\n\n') });
@@ -311,9 +323,9 @@ function parseTranscriptDetail(raw) {
       for (const b of msg.content) {
         if (!b) continue;
         if (b.type === 'text' && b.text) item.blocks.push({ type: 'text', text: b.text });
-        else if (b.type === 'thinking' && b.thinking) item.blocks.push({ type: 'thinking', text: b.thinking });
+        else if (b.type === 'thinking' && b.thinking) item.blocks.push({ type: 'thinking', text: searchMeta ? '' : b.thinking });
         else if (b.type === 'tool_use') {
-          const blk = { type: 'tool_use', id: b.id, name: b.name, input: b.input };
+          const blk = { type: 'tool_use', id: b.id, name: b.name, input: searchMeta ? null : b.input };
           item.blocks.push(blk);
           toolIndex.set(b.id, blk);
         }
@@ -366,7 +378,7 @@ function resolveTranscript(id, expectedKey) {
 function readSession({ id, file, recordKey }) {
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return null; }
-  const detail = parseTranscriptDetail(raw);
+  const detail = parseTranscriptDetail(raw.split(/\r?\n/));
   return {
     id, recordKey,
     cwd: detail.cwd,
@@ -437,4 +449,7 @@ function watchTranscripts() {
   }
 }
 
-module.exports = { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts };
+module.exports = {
+  scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts,
+  listTranscriptFiles, loadCustomTitles, parseTranscriptDetail,
+};

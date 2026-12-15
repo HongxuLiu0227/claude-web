@@ -30,6 +30,19 @@ export interface SessionMeta {
   activeStatus?: 'running' | 'starting';
 }
 
+export interface MessageHit {
+  id: string;
+  recordKey: string;
+  cwd: string;
+  title: string;
+  index: number; // 对应历史回放 items，不是转录文件行号
+  role: 'user' | 'assistant';
+  ts: string | null;
+  before: string;
+  match: string;
+  after: string;
+}
+
 export type Status = 'idle' | 'starting' | 'running' | 'error';
 
 export type AllowedImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';

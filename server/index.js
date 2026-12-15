@@ -2,6 +2,7 @@
 /* HTTP 层：Express 路由 + 静态服务 + 自检/启动。
  *   GET  /api/bootstrap         启动信息（claude 路径/版本/默认 cwd）
  *   GET  /api/sessions          历史会话列表
+ *   POST /api/sessions/search   历史消息全文搜索 {query,favoritesOnly?,offset?}
  *   GET  /api/session?id=       单个会话回放
  *   POST /api/session/flags     设置置顶或收藏 {id,recordKey,pinned?,favorite?}
  *   WS   /api/events            单个 chat 的事件流（WebSocket）
@@ -25,6 +26,7 @@ const {
 } = require('./config');
 const { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
 const { loadSessionFlags, setSessionFlags } = require('./session-flags');
+const { searchMessages } = require('./search');
 const {
   CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
@@ -182,6 +184,9 @@ app.get('/api/sessions', (req, res) => {
   });
   res.json({ sessions, claudeHome: CLAUDE_HOME });
 });
+
+/* 搜索词只放请求体，不进入 URL 和审计日志。 */
+app.post('/api/sessions/search', searchMessages);
 
 /* --- 单个会话内容 --- */
 app.get('/api/session', (req, res) => {

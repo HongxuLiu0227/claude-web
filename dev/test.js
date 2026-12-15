@@ -1171,6 +1171,7 @@ async function main() {
     }
 
     await checkSessionFlags();
+    await require('./search-checks')({ BASE, TOKEN, FAKE_CLAUDE_HOME, AUDIT_LOG, check, get });
 
     /* ================= 会话重命名 / 删除（含杀活进程） & 上下文 Token 水位 ================= */
     {

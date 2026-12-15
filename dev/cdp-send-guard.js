@@ -1,5 +1,6 @@
 /* 浏览器端验证发送、重连与切换会话（构建当前源码后运行）：
  *  侧栏置顶/收藏：筛选、刷新、其他设备同步，不干扰当前会话或草稿
+ *  消息搜索：翻页、过滤、响应乱序、长会话定位与手机抽屉
  *  T5 等待连接期间切换会话 → 消息不投送、原文还原
  *  T6 服务端 409 拒绝 → 原文还原到输入框、可重发
  *  T7 生成中真正断开 WS 并错过 result → 重连从转录恢复，不重发、不丢草稿
@@ -394,6 +395,10 @@ const check = (name, ok, detail = '') => {
         return response;
       };
     })()`);
+
+    await require('./message-search-checks')({
+      evaluate, waitFor, check, click, send_, appendHistory, holdResponse, draftValue,
+    });
 
     /* T8：真实的转录变更触发 A 刷新，等 B 已打开再让 A 刷新完成 */
     await openHistory('guard-a');
