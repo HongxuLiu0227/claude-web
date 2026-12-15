@@ -28,9 +28,17 @@ async function waitFor(fn, label) {
 }
 
 const sent = [];
+// result 会延迟触发列表重读，模拟接口必须与这一步的侧栏数据一致。
+let listedSessions = [];
 const server = http.createServer((req, res) => {
   if (req.url.startsWith('/api/')) {
     res.setHeader('Content-Type', 'application/json');
+    // 桌面联调走真实读写，这里单独验证手机抽屉能显示写入错误。
+    if (req.url === '/api/session/flags') {
+      res.writeHead(500);
+      res.end(JSON.stringify({ error: '模拟标记写入失败' }));
+      return;
+    }
     if (req.url === '/api/chat' && req.method === 'POST') {
       let body = '';
       req.setEncoding('utf8');
@@ -40,7 +48,7 @@ const server = http.createServer((req, res) => {
     }
     res.end(JSON.stringify(req.url.startsWith('/api/bootstrap')
       ? { cwd: ROOT, claudeVersion: 'render-test', permissionModes: ['plan'], deliveryEpoch: 'render-test' }
-      : { sessions: [] }));
+      : { sessions: listedSessions }));
     return;
   }
   const pathname = new URL(req.url, 'http://localhost').pathname;
@@ -266,10 +274,11 @@ server.on('upgrade', (req, socket, head) => {
   console.log('✅ 模型顺序不影响窗口，主模型无法匹配时取消旧窗口值');
 
   // 顶栏上下文水位胶囊（200k / [1m] 自适应 + 高水位红色告警）与侧边栏内联重命名/两步删除交互。
+  listedSessions = [{ id: 's-ui-1', cwd: ROOT, title: '测试会话一', mtime: Date.now(), size: 120, msgs: 3, model: 'claude-sonnet' }];
   await evaluate(`window.__cw.useStore.setState({
     modelId: 'claude-sonnet-4-5', contextTokens: 50000, contextWindow: 0,
     sessionsLoaded: true,
-    sessions: [{ id: 's-ui-1', cwd: ${JSON.stringify(ROOT)}, title: '测试会话一', mtime: Date.now(), size: 120, msgs: 3, model: 'claude-sonnet' }],
+    sessions: ${JSON.stringify(listedSessions)},
   }); true`);
   await waitFor(() => evaluate("document.querySelector('header').innerText.includes('50k · 25%')"), '200k 模型上下文水位');
   await evaluate("window.__cw.useStore.setState({ modelId: 'k3[1m]', contextTokens: 250000 }); true");
@@ -277,17 +286,35 @@ server.on('upgrade', (req, socket, head) => {
   await evaluate("window.__cw.useStore.setState({ modelId: 'claude-sonnet-4-5', contextTokens: 180000 }); true");
   await waitFor(() => evaluate("[...document.querySelectorAll('header span')].some(s => s.textContent.includes('180k · 90%') && s.className.includes('text-destructive'))"), '高水位红色预警');
 
-  // 侧边栏重命名框与两步确认删除按钮
-  await evaluate("document.querySelector('aside button[title=\"重命名会话\"]').click(); true");
+  // 侧边栏菜单支持键盘打开；原有重命名和二次确认都要可用。
+  const menuAction = async (title) => {
+    await evaluate(`document.querySelector('aside button[title="会话操作"]').focus()`);
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+    const item = `document.querySelector('[role=menuitem][title="${title}"]')`;
+    await waitFor(() => evaluate(`!!${item}`), '会话操作 ' + title);
+    await evaluate(`${item}.click(); true`);
+  };
+  await menuAction('重命名会话');
   await waitFor(() => evaluate("!!document.querySelector('aside input[aria-label=\"编辑会话标题\"]')"), '打开内联重命名输入框');
   await evaluate("document.querySelector('aside input[aria-label=\"编辑会话标题\"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
   await waitFor(() => evaluate("!document.querySelector('aside input[aria-label=\"编辑会话标题\"]')"), 'Esc 取消重命名');
-  await evaluate("document.querySelector('aside button[title=\"删除会话\"]').click(); true");
+  await menuAction('删除会话');
   await waitFor(() => evaluate("!!document.querySelector('aside button[title=\"再次点击确认删除\"]')"), '首次点击进入两步删除确认态');
+  await evaluate(`[...document.querySelectorAll('aside button')].find(b => b.innerText === '取消').click()`);
+  await waitFor(() => evaluate(`!!document.querySelector('aside button[title="会话操作"]')`), '取消删除后恢复会话菜单');
+  await menuAction('删除会话');
+  await waitFor(() => evaluate(`!!document.querySelector('aside button[title="再次点击确认删除"]')`), '第二次进入确认态');
+  await evaluate("document.querySelector('textarea').focus()");
+  await waitFor(() => evaluate(`!!document.querySelector('aside button[title="会话操作"]')`), '点击输入框自动取消删除');
   assert.equal(uncaught.length, 0);
   console.log('✅ 顶栏上下文水位（200k/[1m]/高水位预警）与侧边栏重命名/两步删除交互均正常');
 
-  await require('./mobile-checks')({ cdp, evaluate, waitFor, sent, png1x1 });
+  listedSessions = Array.from({ length: 10 }, (_, i) => ({
+    id: 'phone-' + i, recordKey: 'record-' + i, title: '联调 ' + i, cwd: '/tmp/phone-' + i, mtime: Date.now(), msgs: 1,
+    favorite: i === 1, pinnedAt: i === 1 ? Date.now() : null,
+  }));
+  await require('./mobile-checks')({ cdp, evaluate, waitFor, sent, png1x1, sessions: listedSessions });
 
   // 模拟已登录、已有进程和上下文用量的手机视图，检查按钮实际命中区域，排除被隐藏的桌面版副本。
   await evaluate(`window.__cw.useStore.setState(s => ({

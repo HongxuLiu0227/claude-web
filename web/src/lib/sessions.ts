@@ -30,14 +30,38 @@ export function scheduleRefreshSessions() {
   }, 800);
 }
 
+let listSeq = 0;
+
 export async function loadSessions() {
+  const seq = ++listSeq;
   try {
     const j = await api<{ sessions: SessionMeta[] }>('/api/sessions');
+    if (seq !== listSeq) return;
     setState({ sessions: j.sessions || [], sessionsLoaded: true });
   } catch (e) {
+    if (seq !== listSeq) return;
     setState({ sessionsLoaded: true });
     setHint('读取会话列表失败：' + (e as Error).message, true);
   }
+}
+
+type FlagChange = { pinned: boolean } | { favorite: boolean };
+
+export async function setSessionFlag({ id, recordKey }: SessionMeta, change: FlagChange) {
+  const result = await api<{ pinnedAt: number | null; favorite: boolean }>('/api/session/flags', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, recordKey, ...change }),
+    signal: AbortSignal.timeout(15000),
+  });
+  // 只改本次保存的字段。比这次操作更早发出的列表请求不能再覆盖它。
+  listSeq++;
+  const patch = 'pinned' in change ? { pinnedAt: result.pinnedAt } : { favorite: result.favorite };
+  setState({
+    sessions: getState().sessions.map(s => s.recordKey === recordKey && s.id === id && !s.conflict
+      ? { ...s, ...patch } : s),
+  });
+  scheduleRefreshSessions();
 }
 
 /* 历史会话内容指纹：条目数 + 最后一条的大小（流式期间同一条目会长大） */

@@ -1,4 +1,5 @@
 /* 浏览器端验证发送、重连与切换会话（构建当前源码后运行）：
+ *  侧栏置顶/收藏：筛选、刷新、其他设备同步，不干扰当前会话或草稿
  *  T5 等待连接期间切换会话 → 消息不投送、原文还原
  *  T6 服务端 409 拒绝 → 原文还原到输入框、可重发
  *  T7 生成中真正断开 WS 并错过 result → 重连从转录恢复，不重发、不丢草稿
@@ -104,7 +105,7 @@ const check = (name, ok, detail = '') => {
     };
     const waitFor = async (expr, label) => {
       for (let i = 0; i < 200; i++) {
-        if (typeof expr === 'function' ? expr() : await evaluate(expr)) return;
+        if (await (typeof expr === 'function' ? expr() : evaluate(expr))) return;
         await sleep(50);
       }
       throw new Error('等待超时：' + label);
@@ -150,14 +151,21 @@ const check = (name, ok, detail = '') => {
           super(...args);
           const path = new URL(this.url).pathname;
           if (path === '/api/events') window.__chatSocket = this;
-          if (path === '/api/sessions/events') this.addEventListener('message', ev => {
-            if (window.__muteList) ev.stopImmediatePropagation();
-          });
+          if (path === '/api/sessions/events') {
+            window.__listSocket = this;
+            this.addEventListener('message', ev => {
+              if (window.__muteList) ev.stopImmediatePropagation();
+            });
+          }
         }
       };
     ` });
     await send_('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
     await waitFor('!!window.__cw?.useStore.getState().boot', '应用启动');
+
+    await require('./session-flags-checks')({
+      evaluate, waitFor, check, click, send_, base: `http://127.0.0.1:${PORT_SRV}`, token: TOKEN,
+    });
 
     /* fetch 打点：记录每次 /api/chat 的请求与响应，便于诊断 */
     await evaluate(`(() => {

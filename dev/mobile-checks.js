@@ -1,7 +1,7 @@
 // 由 cdp-render-guard.js 调用，复用隔离页面和模拟 /api/chat。
 const assert = require('node:assert/strict');
 
-module.exports = async function mobileChecks({ cdp, evaluate, waitFor, sent, png1x1 }) {
+module.exports = async function mobileChecks({ cdp, evaluate, waitFor, sent, png1x1, sessions }) {
   const wait = (expr, label) => waitFor(() => evaluate(expr), label);
   const update = (patch) => evaluate('window.__cw.useStore.setState(' + JSON.stringify(patch) + '); true');
   const tap = async (selector) => {
@@ -32,9 +32,7 @@ module.exports = async function mobileChecks({ cdp, evaluate, waitFor, sent, png
   await resize(375, 812);
   await update({
     chatId: '', sessionId: null, cwd: '', status: 'idle', messages: [], drafts: {}, draftImages: {},
-    sessions: Array.from({ length: 10 }, (_, i) => ({
-      id: 'phone-' + i, title: '联调 ' + i, cwd: '/tmp/phone-' + i, mtime: Date.now(), msgs: 1,
-    })),
+    sessions,
   });
   await wait("!document.querySelector('aside') && matchMedia('(pointer: coarse)').matches", '切换到手机抽屉');
   await evaluate("document.querySelector('textarea').focus()");
@@ -46,7 +44,49 @@ module.exports = async function mobileChecks({ cdp, evaluate, waitFor, sent, png
   assert.equal(await value(), draft);
   await tap('button[title="会话列表"]');
   await wait("document.querySelectorAll('aside').length === 1", '抽屉只有一份列表');
-  await tap('aside button[title="重命名会话"]');
+  await tap('aside button[title="只看收藏"]');
+  await wait(`document.querySelectorAll('aside [data-session-id]').length === 1
+    && !!document.querySelector('section[data-pinned] [data-session-id="phone-1"]')`, '手机筛选置顶且已收藏的会话');
+  // 暂缓交付标记写入失败的响应，先关抽屉再打开，检查保存中及报错状态。
+  await evaluate(`(() => {
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] !== '/api/session/flags') return response;
+      window.fetch = original;
+      return new Promise(resolve => { window.__finishMark = () => resolve(response); });
+    };
+  })()`);
+  await tap('aside button[title="会话操作"]');
+  await tap('[role=menuitem][title="取消收藏"]');
+  await wait('!!window.__finishMark', '标记请求在途');
+  await tap('aside button[title="关闭"]');
+  await wait("!document.querySelector('aside')", '抽屉关闭');
+  await tap('button[title="会话列表"]');
+  await wait(`document.querySelector('aside button[title="会话操作"]')?.disabled`, '重新打开抽屉时保留正在保存状态');
+  await evaluate('window.__finishMark()');
+  await wait(`document.querySelector('aside [role=alert]')?.innerText.includes('模拟标记写入失败')`, '手机抽屉显示写入错误');
+  assert(await evaluate(`!!document.querySelector('aside [data-session-id="phone-1"]')`), '更新失败应保留原收藏');
+  await tap('aside button[aria-label="关闭错误提示"]');
+  // 横屏搜索时键盘只留下 180px，确认筛选栏不会挤掉整个列表。
+  await resize(844, 390);
+  await tap('aside input[aria-label="搜索会话"]');
+  await cdp('Input.insertText', { text: '联调 1' });
+  await evaluate(`Object.defineProperty(visualViewport, 'height', { configurable: true, value: 180 });
+    visualViewport.dispatchEvent(new Event('resize'))`);
+  await wait(`(() => {
+    const el = document.querySelector('aside [data-session-id="phone-1"] button');
+    const r = el?.getBoundingClientRect();
+    return document.querySelector('aside').clientHeight === 180 && r && r.bottom <= 180
+      && el.contains(document.elementFromPoint(r.left + 16, r.top + r.height / 2));
+  })()`, '横屏键盘弹出，收藏搜索结果完整可点');
+  await tap('aside button[aria-label="清空搜索"]');
+  await evaluate(`delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize'))`);
+  await resize(375, 812);
+  await tap('aside button[title="全部会话"]');
+  console.log('✅ 触屏收藏筛选、写入失败保留标记、横屏软键盘下的搜索结果均正常');
+  await tap('aside button[title="会话操作"]');
+  await tap('[role=menuitem][title="重命名会话"]');
   await wait("document.activeElement.hasAttribute('data-rename')", '编辑标题');
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
