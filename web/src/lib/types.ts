@@ -14,6 +14,8 @@ export interface BootInfo {
 
 export interface SessionMeta {
   id: string;
+  recordKey?: string;
+  conflict?: string;
   cwd: string;
   title: string;
   customTitle?: string;

@@ -21,9 +21,9 @@ const {
   PORT, HOST, PERMISSION_MODES, TOKEN, PASSWORD,
   REMOTE_CAP, ALLOW_REMOTE_BYPASS,
 } = require('./config');
-const { scanSessions, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
+const { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
 const {
-  CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, applyRemotePolicy, submitMessage, stopChat,
+  CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
 const { globalClients, attach, broadcastSessionsChanged } = require('./channel');
@@ -164,7 +164,9 @@ app.get('/api/sessions', (req, res) => {
 
 /* --- 单个会话内容 --- */
 app.get('/api/session', (req, res) => {
-  const data = readSession(String(req.query.id || ''));
+  const target = resolveTranscript(String(req.query.id || ''), req.query.recordKey);
+  if (target.error) return res.status(target.status).json({ error: target.error });
+  const data = readSession(target);
   if (!data) return res.status(404).json({ error: '找不到该会话记录' });
   res.json(data);
 });
@@ -173,9 +175,9 @@ app.get('/api/session', (req, res) => {
 app.post('/api/session/rename', (req, res) => {
   const body = req.body || {};
   const id = String(body.id || '');
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) return res.status(400).json({ error: '会话 ID 无效' });
-  const r = renameSession(id, body.title);
-  if (!r) return res.status(404).json({ error: '找不到该会话记录' });
+  const target = resolveTranscript(id, body.recordKey);
+  if (target.error) return res.status(target.status).json({ error: target.error });
+  const r = renameSession(target, body.title);
   audit('session-rename', { ip: clientIp(req), sessionId: id, title: r.customTitle || '' });
   res.json({ ok: true, ...r });
 });
@@ -183,19 +185,19 @@ app.post('/api/session/rename', (req, res) => {
 /* --- 删除历史会话（先终止关联活跃子进程，再删 .jsonl 与自定义标题） --- */
 app.post('/api/session/delete', async (req, res) => {
   const id = String((req.body || {}).id || '');
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) return res.status(400).json({ error: '会话 ID 无效' });
-  const matching = [...chats.values()].filter((c) => c.id === 's:' + id || c.sessionId === id);
-  await Promise.allSettled(matching.map(async (c) => {
-    await terminateChat(c);
-    c.restarting = false;
-    c.ready = false;
-    c.spawnedConfig = null;
-    c.status = 'idle';
-    for (const ws of c.clients) { try { ws.close(); } catch { /* ignore */ } }
-    chats.delete(c.id);
-  }));
-  const ok = deleteSessionFile(id);
-  if (!ok) return res.status(404).json({ error: '找不到该会话记录' });
+  const target = resolveTranscript(id, req.body?.recordKey);
+  if (target.error) return res.status(target.status).json({ error: target.error });
+  const chat = findChat('s:' + id);
+  if (chat && !(await terminateChat(chat))) {
+    return res.status(409).json({ error: '尚未确认后台进程退出，会话记录已保留。' });
+  }
+  const current = resolveTranscript(id, target.recordKey);
+  if (current.error) return res.status(current.status).json({ error: current.error });
+  if (!deleteSessionFile(current)) return res.status(500).json({ error: '未能删除会话记录' });
+  if (chat) {
+    for (const ws of chat.clients) { try { ws.close(1000, 'session-deleted'); } catch { /* ignore */ } }
+    forgetChat(chat);
+  }
   audit('session-delete', { ip: clientIp(req), sessionId: id });
   res.json({ ok: true });
 });
@@ -248,7 +250,7 @@ function handleUpgrade(req, socket, head) {
       onUpgrade(ws, chat.clients);
       ws.on('close', () => {
         if (!chat.proc && !chat.restarting && !chat.clients.size && !chat.sessionId && chats.get(chat.id) === chat) {
-          chats.delete(chat.id);
+          forgetChat(chat);
         }
       });
       broadcastState(chat); // 首帧与后续广播同一语义：报告进程的实际运行配置
@@ -263,7 +265,7 @@ function handleUpgrade(req, socket, head) {
 app.post('/api/chat', (req, res) => {
   const body = req.body || {};
   const chatId = body.chatId;
-  if (!chatId) return res.status(400).json({ error: 'missing chatId' });
+  if (typeof chatId !== 'string' || !chatId) return res.status(400).json({ error: 'missing chatId' });
   const imgCheck = normalizeImages(body.images);
   if (!imgCheck.ok) return res.status(400).json({ error: imgCheck.error });
   const text = String(body.text || '');
@@ -310,23 +312,21 @@ app.post('/api/chat', (req, res) => {
 
 /* --- 停止 --- */
 app.post('/api/stop', (req, res) => {
-  const chat = chats.get((req.body || {}).chatId);
+  const chat = findChat((req.body || {}).chatId);
   if (chat) stopChat(chat);
   res.json({ ok: true });
 });
 
 /* --- 关闭会话（取消待执行重启与定时器，终止进程；若有在线客户端则保留连接以便下次 --resume） --- */
-app.post('/api/close', (req, res) => {
-  const chat = chats.get((req.body || {}).chatId);
+app.post('/api/close', async (req, res) => {
+  const chat = findChat((req.body || {}).chatId);
   if (chat) {
     const hadSession = !!(chat.sessionId || chat.id.startsWith('s:'));
-    terminateChat(chat);
-    chat.restarting = false;
-    chat.ready = false;
-    chat.spawnedConfig = null;
-    chat.status = 'idle';
-    broadcastState(chat);
-    if (!chat.clients.size) chats.delete(chat.id);
+    if (!(await terminateChat(chat))) {
+      return res.status(409).json({ error: '后台进程仍在退出，暂时无法发送消息。' });
+    }
+    if (!chat.proc) broadcastState(chat);
+    if (!chat.clients.size) forgetChat(chat);
     if (hadSession) broadcastSessionsChanged();
   }
   res.json({ ok: true });

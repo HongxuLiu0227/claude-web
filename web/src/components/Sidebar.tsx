@@ -27,6 +27,7 @@ export function Sidebar() {
   const sessions = useStore((s) => s.sessions);
   const loaded = useStore((s) => s.sessionsLoaded);
   const chatId = useStore((s) => s.chatId);
+  const sessionId = useStore((s) => s.sessionId);
   const open = useStore((s) => s.sidebarOpen);
   const boot = useStore((s) => s.boot);
   const [query, setQuery] = useState('');
@@ -50,12 +51,12 @@ export function Sidebar() {
   }, [sessions, query]);
 
   const commitRename = (s: SessionMeta) => {
-    if (editingId !== s.id) return;
+    if (editingId !== (s.recordKey || s.id) || s.conflict) return;
     setEditingId(null);
     const next = editValue.trim();
     const prevCustom = s.customTitle || '';
     if (next === s.title && (next === prevCustom || !prevCustom)) return;
-    void renameSession(s.id, next);
+    void renameSession(s, next);
   };
 
   const body = (
@@ -109,14 +110,23 @@ export function Sidebar() {
               <span className="text-muted-foreground/60">{list.length}</span>
             </div>
             {list.map((s) => {
-              const active = chatId === 's:' + s.id;
-              const isEditing = editingId === s.id;
-              const isConfirming = confirmDeleteId === s.id;
+              const active = sessionId === s.id || chatId === 's:' + s.id;
+              const key = s.recordKey || s.id;
+              const isEditing = editingId === key && !s.conflict;
+              const isConfirming = confirmDeleteId === key;
+              if (s.conflict) {
+                return (
+                  <div key={key} className="px-3 py-2 text-xs text-muted-foreground">
+                    <div className="truncate">{s.title}</div>
+                    <div className="text-amber">{s.conflict}，已暂停操作</div>
+                  </div>
+                );
+              }
 
               if (isEditing) {
                 return (
                   <div
-                    key={s.id}
+                    key={key}
                     className="px-2.5 py-1.5 rounded-lg mb-0.5 bg-accent border border-primary/40"
                   >
                     <input
@@ -144,7 +154,7 @@ export function Sidebar() {
 
               return (
                 <div
-                  key={s.id}
+                  key={key}
                   onMouseLeave={() => {
                     if (isConfirming) setConfirmDeleteId(null);
                   }}
@@ -188,7 +198,7 @@ export function Sidebar() {
                       onClick={(e) => {
                         e.stopPropagation();
                         setConfirmDeleteId(null);
-                        setEditingId(s.id);
+                        setEditingId(key);
                         setEditValue(s.title);
                       }}
                       className="rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background/70 transition-colors"
@@ -202,9 +212,9 @@ export function Sidebar() {
                         e.stopPropagation();
                         if (isConfirming) {
                           setConfirmDeleteId(null);
-                          void deleteSession(s.id);
+                          void deleteSession(s);
                         } else {
-                          setConfirmDeleteId(s.id);
+                          setConfirmDeleteId(key);
                         }
                       }}
                       className={cn(

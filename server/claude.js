@@ -132,9 +132,38 @@ const CLAUDE_BIN = findClaude();
 
 /** chatId -> chat */
 const chats = new Map();
+// 主表按创建时的 chatId 保存，每个进程只遍历一次。正式 ID 只是同一对象的索引。
+const bySession = new Map();
+
+function findChat(id) {
+  return (typeof id === 'string' && id.startsWith('s:') && bySession.get(id.slice(2))) || chats.get(id);
+}
+
+function forgetChat(chat) {
+  if (chats.get(chat.id) === chat) chats.delete(chat.id);
+  if (bySession.get(chat.sessionId) === chat) bySession.delete(chat.sessionId);
+}
+
+function bindSession(chat, sessionId) {
+  const existing = findChat('s:' + sessionId);
+  if (existing && existing !== chat) {
+    if (existing.proc || existing.restarting || existing.terminating) return false;
+    // 转录先于 init 出现在列表中时，历史页可能已经订阅了一个空对象。
+    for (const ws of existing.clients) {
+      chat.clients.add(ws);
+      ws.once('close', () => chat.clients.delete(ws));
+    }
+    existing.clients.clear();
+    forgetChat(existing);
+  }
+  if (bySession.get(chat.sessionId) === chat) bySession.delete(chat.sessionId);
+  chat.sessionId = sessionId;
+  bySession.set(sessionId, chat);
+  return true;
+}
 
 function getChat(id, cwd) {
-  let c = chats.get(id);
+  let c = findChat(id);
   if (!c) {
     c = {
       id,
@@ -154,7 +183,8 @@ function getChat(id, cwd) {
       stopTimer: null,
       idleTimer: null,
       spawnedConfig: null,  // 本次进程启动时写入命令行的配置快照
-      restarting: false,    // 有重启在进行：新消息排队，不允许绕过
+      restarting: false,    // 重启期间拒绝新消息
+      terminating: null,    // 释放、删除与服务退出共享同一次进程清理
       restartGen: 0,        // 重启代际：取消/取代旧重启的令牌
       restartKillTimer: null,
       restartFailTimer: null,
@@ -258,6 +288,7 @@ function applyPendingConfig(chat) {
  * 丢弃待发送请求、代际作废（迟到的 exit 不能再自动执行），绝不绕过未终止的旧进程。 */
 function restartClaude(chat) {
   if (chat.restarting) return; // 串行：已有重启在进行
+  clearIdleTimer(chat); // 已接受新的消息，上一轮的回收期限不再有效
   const old = chat.proc;
   if (!old) {
     applyPendingConfig(chat);
@@ -313,29 +344,41 @@ function restartClaude(chat) {
   try { old.kill(); } catch { /* ignore */ }
 }
 
-/** 终止一个 chat 的进程并取消所有待执行任务（关闭会话 / 服务退出用）。
- * 返回 Promise：进程退出或等待上限（SIGTERM 2s→SIGKILL，再等 0.6s）后兑现。 */
+/** 只有收到 exit 才释放进程引用。超时返回 false，继续跟踪并拒绝新消息。 */
 function terminateChat(chat) {
+  if (chat.terminating) return chat.terminating;
   cancelRestart(chat);
   clearIdleTimer(chat);
   if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
   chat.pending.length = 0;
   const p = chat.proc;
-  if (!p) return Promise.resolve();
-  chat.proc = null;
+  if (!p) return Promise.resolve(true);
   p._retired = true;
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => { if (!done) { done = true; resolve(); } };
-    p.once('exit', finish);
-    try { p.stdin.end(); } catch { /* ignore */ }
-    try { p.kill(); } catch { /* ignore */ }
-    // 不响应 SIGTERM 的进程兜底 SIGKILL；再等 0.6s 仍不退出也放弃等待（进程跟踪保留在 p 上）
-    const t1 = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 2000);
-    const t2 = setTimeout(finish, 2600);
-    if (t1.unref) t1.unref();
-    if (t2.unref) t2.unref();
+  const cleanup = new Promise((resolve) => {
+    const force = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 2000);
+    const timeout = setTimeout(() => {
+      chat.status = 'error';
+      broadcastState(chat);
+      resolve(false);
+    }, 2600);
+    p.once('exit', (code, signal) => {
+      clearTimeout(force);
+      clearTimeout(timeout);
+      chat.terminating = null;
+      if (chat.proc === p) chat.proc = null;
+      chat.restarting = false;
+      chat.ready = false;
+      chat.spawnedConfig = null;
+      chat.status = 'idle';
+      sseSend(chat, 'exit', { code, signal });
+      broadcastState(chat);
+      resolve(true);
+    });
   });
+  chat.terminating = cleanup;
+  try { p.stdin.end(); } catch { /* ignore */ }
+  try { p.kill(); } catch { /* ignore */ }
+  return cleanup;
 }
 
 function spawnClaude(chat) {
@@ -448,13 +491,17 @@ function onClaudeLine(chat, line) {
     return;
   }
 
-  sseSend(chat, 'ev', { d: evt });
-
-  if (evt.type === 'system' && evt.subtype === 'init') {
-    if (evt.session_id && evt.session_id !== chat.sessionId) {
-      chat.sessionId = evt.session_id;
-      broadcastSessionsChanged(); // 新会话诞生，通知所有页面刷新列表
+  const init = evt.type === 'system' && evt.subtype === 'init';
+  if (init && evt.session_id && evt.session_id !== chat.sessionId) {
+    if (!bindSession(chat, evt.session_id)) {
+      sseSend(chat, 'error', { text: '此会话已在其他进程运行，请重新打开原会话。' });
+      void terminateChat(chat);
+      return;
     }
+    broadcastSessionsChanged();
+  }
+  sseSend(chat, 'ev', { d: evt });
+  if (init) {
     chat.modelInfo = { id: evt.model, tools: (evt.tools || []).length };
     chat.ready = true;
     const queued = chat.pending.splice(0);
@@ -523,10 +570,14 @@ function writeUserMessage(chat, text, images = []) {
  * @returns {{ok: true} | {ok: false, reason: string}}
  */
 function submitMessage(chat, req) {
+  const sessionId = chat.id.startsWith('s:') ? chat.id.slice(2) : (chat.sessionId || req.sessionId);
+  if (req.sessionId && req.sessionId !== sessionId) {
+    return { ok: false, reason: '会话已切换，请重新打开后发送。' };
+  }
   if (chat.restarting) {
     return { ok: false, reason: '正在重启进程应用新配置，本条消息未执行，请稍后重发。' };
   }
-  if (chat.proc && chat.proc._retired) {
+  if (chat.terminating || chat.proc?._retired) {
     return { ok: false, reason: '正在清理旧进程，本条消息未执行，请稍后重试。' };
   }
   if (chat.status === 'running') {
@@ -534,9 +585,11 @@ function submitMessage(chat, req) {
   }
 
   // —— 通过准入，以下才允许变更 chat ——
+  if (sessionId && !chat.sessionId && !bindSession(chat, sessionId)) {
+    return { ok: false, reason: '此会话已在其他进程运行，请从列表重新打开。' };
+  }
   applyConfig(chat, req);
   if (req.cwd && !chat.proc) chat.cwd = req.cwd;
-  if (req.sessionId && !chat.sessionId && !chat.proc) chat.sessionId = req.sessionId;
 
   if (!chat.proc) {
     const p = spawnClaude(chat);
@@ -565,6 +618,7 @@ function flushPending(chat) {
 /** 停止：重启等待中 → 取消 respawn（旧进程清理继续）；旧进程退役中 → 无可中断；
  * 否则走 control_request interrupt，2.5s 内没结果再杀进程 */
 function stopChat(chat) {
+  if (chat.terminating) return;
   if (chat.restarting) {
     cancelRestart(chat);
     const dropped = chat.pending.length;
@@ -612,11 +666,9 @@ function scheduleIdleReap(chat) {
   if (!IDLE_TIMEOUT_MIN || !chat.proc || chat.status !== 'idle') return;
   chat.idleTimer = setTimeout(() => {
     chat.idleTimer = null;
-    if (!chat.proc || chat.status !== 'idle') return;
+    if (!chat.proc || chat.status !== 'idle' || chat.restarting || chat.terminating) return;
     log('idle reap', chat.id, chat.sessionId || '');
-    chat.expectExit = true; // 空闲回收，退出不报错误
-    try { chat.proc.stdin.end(); } catch { /* ignore */ }
-    try { chat.proc.kill(); } catch { /* ignore */ }
+    void terminateChat(chat);
     sseSend(chat, 'notice', { text: '空闲超时，已挂起 claude 进程（下次发消息自动恢复会话）' });
   }, IDLE_TIMEOUT_MIN * 60e3);
   if (chat.idleTimer.unref) chat.idleTimer.unref();
@@ -652,5 +704,5 @@ function shutdownAll() {
 
 module.exports = {
   CLAUDE_BIN, ALLOWED_IMAGE_TYPES, normalizeImages, buildEnv, claudeCommand, probeVersion,
-  chats, getChat, applyRemotePolicy, submitMessage, stopChat, cancelRestart, terminateChat, broadcastState, shutdownAll, log,
+  chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat, cancelRestart, terminateChat, broadcastState, shutdownAll, log,
 };

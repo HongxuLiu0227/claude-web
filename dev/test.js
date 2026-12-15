@@ -155,6 +155,35 @@ async function main() {
     }
   }
 
+  /* 模拟始终未收到 exit 的清理超时，真实进程无法稳定制造这个时序。 */
+  {
+    const timers = [];
+    const ctx = {
+      module: { exports: {} }, process, console,
+      require: (name) => {
+        if (name === './config') return { argv: { claude: 'mock' } };
+        if (name === './channel') return { sseSend() {}, broadcastSessionsChanged() {} };
+        return require(name);
+      },
+      setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; },
+      clearTimeout(timer) { timer.cancelled = true; },
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'server/claude.js'), 'utf8'), ctx);
+    const { getChat, submitMessage, terminateChat } = ctx.module.exports;
+    const chat = getChat('s:delayed-exit', ROOT);
+    const signals = [];
+    const child = new (require('node:events').EventEmitter)();
+    child.kill = (signal = 'SIGTERM') => signals.push(signal);
+    child.stdin = { end() {} };
+    chat.proc = child;
+    const cleanup = terminateChat(chat);
+    for (const timer of timers.sort((a, b) => a.ms - b.ms)) if (!timer.cancelled) timer.fn();
+    check('清理超时保留跟踪，拒绝再发', !(await cleanup) && chat.proc === child
+      && signals.join(',') === 'SIGTERM,SIGKILL' && !submitMessage(chat, { text: '拒绝' }).ok);
+    child.emit('exit', null, 'SIGKILL');
+    check('迟到的退出通知解除清理锁', !chat.proc && !chat.terminating && chat.status === 'idle');
+  }
+
   /* 转录元信息增量解析 + 缓存失效回收测试 */
   {
     const projRoot = path.join(TMP, 'transcript-unit');
@@ -189,14 +218,15 @@ async function main() {
     const s1 = scanSessions();
     check('转录首扫解析元信息正确', s1.length === 1 && s1[0].msgs === 1 && s1[0].title === '你好中文测试' && s1[0].model === 'claude-1');
 
-    // 尾部追加新行：只读新增字节，不重读前面 2KB
+    // 尾部追加新行：允许校验旧内容的两个小片段，不重读整个历史
     reads.length = 0;
     const line3 = JSON.stringify({ type: 'assistant', message: { model: 'claude-2', content: [{ type: 'text', text: '新回复' }] } }) + '\n';
     const line4 = JSON.stringify({ type: 'ai-title', aiTitle: '增量标题' }) + '\n';
     const appendedBytes = Buffer.byteLength(line3 + line4, 'utf8');
     fs.appendFileSync(file, line3 + line4);
     const s2 = scanSessions();
-    check('尾部追加仅增量读取新增字节', reads.length === 1 && reads[0].length === appendedBytes && reads[0].position > 2000, JSON.stringify(reads));
+    check('尾部追加仅多读首尾校验片段', reads.some(r => r.position > 2000 && r.length === appendedBytes)
+      && reads.reduce((sum, r) => sum + r.length, 0) <= appendedBytes + 512, JSON.stringify(reads));
     check('增量续读正确累加 msgs 并更新 title/model', s2[0].msgs === 2 && s2[0].title === '增量标题' && s2[0].model === 'claude-2');
 
     // 半行写入（无换行）→ 稍后补齐换行：不丢行也不重复计数
@@ -215,6 +245,14 @@ async function main() {
     fs.writeFileSync(file, rewritten);
     const sRewrite = scanSessions();
     check('文件截断重写自动回退全量解析', reads.length === 1 && reads[0].position === 0 && sRewrite[0].msgs === 1 && sRewrite[0].title === '重写后');
+
+    // 同 inode 下的原地重写也可能让文件变大，不能保留旧标题和回复计数。
+    fs.writeFileSync(file, line1 + line2);
+    const larger = scanSessions()[0];
+    check('原地重写成更大文件时重新统计', larger.title === '你好中文测试' && larger.msgs === 1 && larger.model === 'claude-1');
+    fs.writeFileSync(file, line1.replace('你好中文测试', '重写中文测试') + line2 + line3);
+    const changedHead = scanSessions()[0];
+    check('旧末尾不变但开头改变时也能识别重写', changedHead.title === '重写中文测试' && changedHead.msgs === 2);
 
     // 文件删除后 scanCache 回收
     fs.unlinkSync(file);
@@ -630,6 +668,8 @@ async function main() {
       await postChat(c5, 'H1', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit --mock-late-result' });
       await waitFor(() => s.results >= 1, 15000, 'S5 第一轮');
 
+      // 让第一轮的 3s 空闲期限落在随后等待旧进程退出的 2s 窗口内。
+      await sleep((IDLE_SEC - 1) * 1000);
       const startsBefore = readMockLog().filter((r) => r.event === 'start').length;
       await postChat(c5, 'H2', { permissionMode: 'plan', extraArgs: '--mock-hang-exit --mock-late-result' });
       await sleep(1000); // SIGTERM 被忽略期间（< 2s SIGKILL 兜底）
@@ -638,6 +678,8 @@ async function main() {
       check('S5 旧进程迟到的 result 被隔离', !s.resultTexts.includes('迟到输出'), `resultTexts=${s.resultTexts.length} 条`);
 
       await waitFor(() => s.results >= 2, 20000, 'S5 第二轮完成（SIGKILL 后重启）');
+      check('S5 旧空闲计时器不取消新回合，新消息只执行一次', s.results === 2
+        && readMockLog().filter(r => r.event === 'msg' && r.text === 'H2').length === 1);
       const iLast = s.inits[s.inits.length - 1];
       check('S5 SIGKILL 兜底后重启成功且用新配置', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
       // 时序证据：SIGTERM 旧进程 →（等待约 2s 终止失败 → SIGKILL → exit）→ 才启动新进程
@@ -701,6 +743,74 @@ async function main() {
       await waitFor(() => s.results >= 2, 15000, 'S6b 释放后重发完成');
       const i2 = s.inits[s.inits.length - 1];
       check('S6b 释放后同 WS 连接可自动 --resume 恢复', s.inits.length === 2 && i2.pid !== pid1 && argvHas(i2.argv, '--resume', s.inits[0].session_id));
+      s.close();
+    }
+
+    /* ================= 场景 6c：新建后切走，从侧栏按正式 ID 重开仍是原进程 ================= */
+    {
+      const tempId = 'n:reopen-' + Date.now();
+      const first = openChatStream(tempId);
+      await waitFor(() => first.states.length > 0, 5000, 'S6c 首次连接');
+      await postChat(tempId, 'REOPEN-1', { permissionMode: 'plan' });
+      await waitFor(() => first.inits.length > 0, 5000, 'S6c 获得正式 ID');
+      const { session_id: sessionId, pid } = first.inits[0];
+      first.close();
+
+      const chatId = 's:' + sessionId;
+      const reopened = openChatStream(chatId);
+      await waitFor(() => reopened.states.length > 0, 5000, 'S6c 重开首帧');
+      check('S6c 重开首帧沿用原进程状态和权限',
+        reopened.states[0] === 'running' && reopened.procAlives[0] && reopened.perms[0] === 'plan');
+      const extra = await postChat(chatId, 'REOPEN-2', { sessionId, permissionMode: 'plan' });
+      check('S6c 按正式 ID 追加消息仍被拒绝（409）', extra.status === 409, `HTTP ${extra.status}`);
+      await waitFor(() => reopened.results > 0, 10000, 'S6c 原回合完成');
+      check('S6c 新连接接到原回合增量及结果，未双开也未执行追加消息',
+        reopened.text.length > 0 && reopened.results === 1 && pidAlive(pid)
+        && !logSince('REOPEN-1').some((r) => r.event === 'start' || r.text === 'REOPEN-2'));
+      reopened.close();
+    }
+
+    /* ================= 场景 6d：手动释放或删除时，在旧进程退出前禁止另一标签页发送 ================= */
+    for (const deleting of [false, true]) {
+      const label = deleting ? 'S6d 删除' : 'S6d 释放';
+      const sessionId = (deleting ? 'deleting-' : 'closing-') + Date.now();
+      const chatId = 's:' + sessionId;
+      const dir = path.join(FAKE_CLAUDE_HOME, 'projects', 'p-cleanup');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, sessionId + '.jsonl');
+      fs.writeFileSync(file, JSON.stringify({ type: 'user', sessionId, cwd: ROOT, message: { content: label } }) + '\n');
+
+      const s = openChatStream(chatId);
+      await waitFor(() => s.states.length > 0, 5000, label + '首帧');
+      await postChat(chatId, label, { sessionId, extraArgs: '--mock-hang-exit' });
+      await waitFor(() => s.results === 1 && s.states.at(-1) === 'idle', 15000, label + '前空闲');
+      const pid = s.inits[0].pid;
+      const cleanup = fetch(BASE + (deleting ? '/api/session/delete' : '/api/close'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify(deleting ? { id: sessionId } : { chatId }),
+      });
+
+      // 等待旧进程收到终止信号，确保检查的是清理窗口，不是生成中或清理完成后。
+      const retiring = await waitFor(() => readMockLog().some((r) => r.event === 'sigterm' && r.pid === pid),
+        5000, label + '收到 SIGTERM');
+      const blocked = await postChat(chatId, label + '中追加', { sessionId, extraArgs: '' });
+      check(label + '过程中拒绝并发消息（409）', retiring && pidAlive(pid) && blocked.status === 409,
+        `HTTP ${blocked.status}`);
+      const response = await cleanup;
+      check(label + '成功时旧进程已退出，转录文件状态正确',
+        response.status === 200 && !pidAlive(pid) && fs.existsSync(file) === !deleting);
+      // 即使接口过早返回，也等到清理窗口结束再核对 mock 的 start/msg 记录。
+      await waitFor(() => !pidAlive(pid), 5000, label + '旧进程退出');
+      check(label + '期间未启动第二个进程、未投送追加消息',
+        !logSince(label).some((r) => r.event === 'start' || r.text === label + '中追加'));
+
+      if (!deleting) {
+        const resumed = await postChat(chatId, label + '后重发', { sessionId, extraArgs: '' });
+        await waitFor(() => s.results >= 2, 15000, label + '后恢复');
+        check(label + '后可在原连接恢复同一会话', resumed.status === 200 && s.results === 2
+          && s.inits.length === 2 && s.inits[1].pid !== pid && argvHas(s.inits[1].argv, '--resume', sessionId));
+      }
       s.close();
     }
 
@@ -860,6 +970,37 @@ async function main() {
         userBlocks.length === 1 && userBlocks[0].type === 'image'
         && userBlocks[0].mediaType === 'image/png' && userBlocks[0].data === png1x1,
         JSON.stringify(userBlocks.map((b) => b.type + ':' + b.mediaType)));
+    }
+
+    /* 复制的记录、文件名和内容不一致、旧页面引用已替换的文件都不能误操作 */
+    {
+      const base = path.join(FAKE_CLAUDE_HOME, 'projects');
+      const write = (dir, name, id) => {
+        fs.mkdirSync(path.join(base, dir), { recursive: true });
+        const file = path.join(base, dir, name + '.jsonl');
+        fs.writeFileSync(file, JSON.stringify({ type: 'user', sessionId: id, cwd: dir, message: { content: dir } }) + '\n');
+        return file;
+      };
+      const edit = (action, id, recordKey) => fetch(BASE + '/api/session/' + action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ id, recordKey, title: '不能误改' }),
+      });
+      const id = 'duplicate';
+      const a = write('copy-a', id, id);
+      const b = write('copy-b', id, id);
+      const rows = JSON.parse((await get('/api/sessions')).body).sessions.filter(x => x.id === id);
+      const keyB = rows.find(x => x.cwd === 'copy-b')?.recordKey;
+      check('同 ID 的两个记录拥有不同的文件标识', !!keyB && new Set(rows.map(x => x.recordKey)).size === 2);
+      check('打开和重命名遇到同名副本时拒绝猜测目标',
+        (await get('/api/session?id=' + id)).status === 409 && (await edit('rename', id, keyB)).status === 409);
+      check('删除有歧义的会话时两份记录均保留',
+        (await edit('delete', id)).status === 409 && (await edit('delete', id, keyB)).status === 409
+        && fs.existsSync(a) && fs.existsSync(b));
+      fs.renameSync(b, b + '.bak');
+      check('原记录已移走时旧列表不能误删另一份记录', (await edit('delete', id, keyB)).status === 409 && fs.existsSync(a));
+      const mismatch = write('copy-b', 'mismatch', 'other-id');
+      check('文件名与会话 ID 不符时拒绝删除', (await edit('delete', 'mismatch')).status === 409 && fs.existsSync(mismatch));
     }
 
     /* ================= 会话重命名 / 删除（含杀活进程） & 上下文 Token 水位 ================= */

@@ -3,6 +3,7 @@
  * 做历史列表（带 mtime 缓存）、单会话回放解析、以及 fs.watch 变更监听。 */
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('crypto');
 const { PROJECTS_DIR, DATA_DIR } = require('./config');
 const { broadcastSessionsChanged } = require('./channel');
 
@@ -55,7 +56,10 @@ function calcContextTokens(usage) {
     + (Number(usage.output_tokens) || 0);
 }
 
-function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
+// 追加消息不改变标识。移动、替换文件后，旧页面的操作不能落到另一条记录上。
+function recordKey(file, st) {
+  return createHash('sha256').update(JSON.stringify([file, st.dev, st.ino, st.birthtimeMs])).digest('hex');
+}
 
 function readRange(file, offset, length) {
   if (length <= 0) return Buffer.alloc(0);
@@ -116,17 +120,36 @@ function contentToText(c) {
   return String(c);
 }
 
-/** 解析单个转录文件，抽出列表页需要的元信息（尾部追加走增量续读，截断/重写自动全量重扫） */
+// inode 不变且文件变大仍可能是原地重写。校验已解析区域的开头和末尾，
+// 保持大转录文件的追加开销有界。未换行的尾部本就会在下次从 offset 重读。
+const SAMPLE = 256;
+function matchesBoundary(file, cached) {
+  if (!cached.offset) return false;
+  try {
+    return readRange(file, 0, cached.head.length).equals(cached.head)
+      && readRange(file, cached.offset - cached.tail.length, cached.tail.length).equals(cached.tail);
+  } catch { return false; }
+}
+
+function boundarySamples(previous, bytes) {
+  // 只复制样本，避免 subarray 长期持有整份转录所在的 Buffer。
+  const head = previous?.head || Buffer.alloc(0);
+  const tail = previous?.tail || Buffer.alloc(0);
+  return {
+    head: Buffer.concat([head, bytes.subarray(0, SAMPLE - head.length)]),
+    tail: Buffer.concat([tail, bytes.subarray(-SAMPLE)]).subarray(-SAMPLE),
+  };
+}
+
+/** 解析单个转录文件，抽出列表页需要的元信息 */
 function parseTranscriptMeta(file, st) {
   const cached = scanCache.get(file);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
+  const sameFile = cached && cached.ino === st.ino && cached.birthtimeMs === st.birthtimeMs;
+  if (sameFile && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ctimeMs === st.ctimeMs) {
     return cached.meta;
   }
 
-  const sameFile = cached
-    && cached.ino === st.ino
-    && (st.ino !== 0 || cached.birthtimeMs === st.birthtimeMs);
-  const canIncremental = sameFile && st.size > cached.size && cached.offset <= st.size;
+  const canIncremental = sameFile && st.size > cached.size && matchesBoundary(file, cached);
 
   const baseMeta = canIncremental ? { ...cached.baseMeta } : emptyMeta(file);
   let offset = canIncremental ? cached.offset : 0;
@@ -151,9 +174,11 @@ function parseTranscriptMeta(file, st) {
 
   scanCache.set(file, {
     mtimeMs: st.mtimeMs,
+    ctimeMs: st.ctimeMs,
     size: st.size,
     ino: st.ino,
     birthtimeMs: st.birthtimeMs,
+    ...boundarySamples(canIncremental ? cached : null, buf.subarray(0, lastNl + 1)),
     offset,
     baseMeta,
     meta,
@@ -165,6 +190,7 @@ function parseTranscriptMeta(file, st) {
 function scanSessions() {
   const out = [];
   const seen = new Set();
+  const byId = new Map();
   const customTitles = loadCustomTitles();
   let dirs = [];
   try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch {
@@ -185,9 +211,10 @@ function scanSessions() {
       if (!st.size) continue;
       seen.add(file);
       const meta = parseTranscriptMeta(file, st);
-      const customTitle = customTitles[meta.sessionId] || null;
-      out.push({
-        id: meta.sessionId,
+      const id = path.basename(file, '.jsonl');
+      const customTitle = customTitles[id] || null;
+      const row = {
+        id, recordKey: recordKey(file, st),
         cwd: meta.cwd || '',
         title: customTitle || meta.title || meta.firstUser || '(无标题)',
         ...(customTitle ? { customTitle } : {}),
@@ -195,7 +222,12 @@ function scanSessions() {
         size: st.size,
         msgs: meta.msgs,
         model: meta.model,
-      });
+      };
+      if (meta.sessionId !== id) row.conflict = '文件名与记录中的会话 ID 不一致';
+      const other = byId.get(id);
+      if (other) row.conflict = other.conflict = '多个项目中存在同 ID 会话';
+      byId.set(id, row);
+      out.push(row);
     }
   }
   // 回收磁盘上已删除会话的缓存条目，避免常驻进程内存只增不减
@@ -307,26 +339,36 @@ function parseTranscriptDetail(raw) {
   };
 }
 
-function findTranscriptFile(sessionId) {
-  if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
-  let dirs = [];
-  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return null; }
+// 所有操作都先确认唯一目标。旧客户端可以省略 recordKey，但仍不得处理歧义记录。
+function resolveTranscript(id, expectedKey) {
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return { status: 400, error: '会话 ID 无效' };
+  const conflict = { status: 409, error: '会话记录已变更或存在同名副本，请刷新列表并检查记录' };
+  let dirs;
+  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return conflict; }
+  let found;
   for (const d of dirs) {
     if (!d.isDirectory()) continue;
-    const p = path.join(PROJECTS_DIR, d.name, sessionId + '.jsonl');
-    if (exists(p)) return p;
+    const file = path.join(PROJECTS_DIR, d.name, id + '.jsonl');
+    let st;
+    try { st = fs.lstatSync(file); } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      return conflict;
+    }
+    if (found || !st.isFile() || !st.size) return conflict;
+    const key = recordKey(file, st);
+    if (expectedKey != null && key !== expectedKey) return conflict;
+    if (parseTranscriptMeta(file, st).sessionId !== id) return conflict;
+    found = { id, file, recordKey: key };
   }
-  return null;
+  return found || { status: 404, error: '找不到该会话记录' };
 }
 
-function readSession(sessionId) {
-  const file = findTranscriptFile(sessionId);
-  if (!file) return null;
+function readSession({ id, file, recordKey }) {
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return null; }
   const detail = parseTranscriptDetail(raw);
   return {
-    id: sessionId,
+    id, recordKey,
     cwd: detail.cwd,
     model: detail.model,
     contextTokens: detail.contextTokens,
@@ -335,8 +377,7 @@ function readSession(sessionId) {
 }
 
 /** 自定义重命名会话（空字符串表示清除自定义标题，恢复自动标题） */
-function renameSession(sessionId, rawTitle) {
-  if (!findTranscriptFile(sessionId)) return null;
+function renameSession({ id: sessionId }, rawTitle) {
   const clean = String(rawTitle ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const current = loadCustomTitles();
   const next = Object.assign(Object.create(null), current);
@@ -348,9 +389,7 @@ function renameSession(sessionId, rawTitle) {
 }
 
 /** 删除磁盘上的会话转录文件及自定义标题（调用方需先终止关联的活跃子进程） */
-function deleteSessionFile(sessionId) {
-  const file = findTranscriptFile(sessionId);
-  if (!file) return false;
+function deleteSessionFile({ id: sessionId, file }) {
   try {
     fs.unlinkSync(file);
   } catch (err) {
@@ -398,4 +437,4 @@ function watchTranscripts() {
   }
 }
 
-module.exports = { scanSessions, readSession, renameSession, deleteSessionFile, watchTranscripts };
+module.exports = { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts };

@@ -29,6 +29,7 @@ interface Store {
   chatId: string; // 'n:随机'（新对话）或 's:<sessionId>'（打开的历史会话）
   cwd: string;
   sessionId: string | null;
+  recordKey?: string; // 打开历史记录时确认的文件标识
   status: Status;
   procAlive: boolean; // 当前会话在服务端是否有存活的 claude 子进程
   cost: number;

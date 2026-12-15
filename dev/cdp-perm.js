@@ -32,6 +32,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     env: {
       ...process.env,
       CLAUDE_EXE: path.join(ROOT, 'dev', 'mock-claude.js'),
+      HOME: TMP, USERPROFILE: TMP,
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
     },

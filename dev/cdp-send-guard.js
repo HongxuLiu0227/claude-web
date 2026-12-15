@@ -1,6 +1,9 @@
-/* 浏览器端验证发送链路的两个保护（构建当前源码后运行）：
+/* 浏览器端验证发送、重连与切换会话（构建当前源码后运行）：
  *  T5 等待连接期间切换会话 → 消息不投送、原文还原
  *  T6 服务端 409 拒绝 → 原文还原到输入框、可重发
+ *  T7 重连后同一回复保持一个气泡
+ *  T8 历史刷新晚于会话切换 → 正文和 Token 用量不串台
+ *  T9 释放响应晚于会话切换 → 不打断新会话的流式输出
  *
  * 用 __cw 调试钩子精确控制时序（比赌网络往返可靠）；
  * 用 mock 进程记录断言消息是否真实进入进程。
@@ -27,13 +30,24 @@ const check = (name, ok, detail = '') => {
 };
 
 (async () => {
-  fs.mkdirSync(path.join(TMP, 'claude-home', 'projects'), { recursive: true });
+  const project = path.join(TMP, 'claude-home', 'projects', 'guard');
+  fs.mkdirSync(project, { recursive: true });
+  const appendHistory = (id, type, text, tokens) => {
+    const message = { role: type, content: [{ type: 'text', text }], usage: { input_tokens: tokens } };
+    fs.appendFileSync(path.join(project, id + '.jsonl'),
+      JSON.stringify({ sessionId: id, cwd: ROOT, type, message }) + '\n');
+  };
+  for (const id of ['guard-a', 'guard-b']) {
+    appendHistory(id, 'user', id);
+    appendHistory(id, 'assistant', '正文-' + id, id === 'guard-a' ? 1000 : 2000);
+  }
   const srv = spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
     '--port', String(PORT_SRV), '--open', 'false', '--token', TOKEN,
   ], {
     env: {
       ...process.env,
+      HOME: TMP, USERPROFILE: TMP, // 审计、标题等数据也只写到测试目录
       CLAUDE_EXE: path.join(ROOT, 'dev', 'mock-claude.js'),
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
@@ -289,6 +303,87 @@ const check = (name, ok, detail = '') => {
     await sleep(500);
     const assistantBubbles = await evaluate(`[...document.querySelectorAll('main div.px-6.py-2')].filter(e => !e.className.includes('justify-end')).length`);
     check('T7 重连后同一回复只有一个气泡', assistantBubbles === 1, `assistant 气泡数=${assistantBubbles}`);
+
+    const waitFor = async (expr, label) => {
+      for (let i = 0; i < 200; i++) {
+        if (await evaluate(expr)) return;
+        await sleep(50);
+      }
+      throw new Error('等待超时：' + label);
+    };
+    const openHistory = async (id) => {
+      const button = `[...document.querySelectorAll('aside button')].find(b => b.textContent.includes('${id}'))`;
+      if (!(await click(button))) throw new Error('侧栏找不到会话 ' + id);
+      await waitFor(`window.__cw.useStore.getState().sessionId === '${id}'`, '打开 ' + id);
+    };
+    // 读完真实响应后只延迟交付给 api()。交付后等到下一任务，让页面先处理完响应。
+    const holdResponse = (pathname) => evaluate(`(() => {
+      const orig = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await orig(...args);
+        if (new URL(args[0], location.href).pathname === '${pathname}' && response.ok) {
+          window.fetch = orig;
+          const body = await response.json();
+          response.json = () => new Promise(resolve => {
+            window.__release = () => {
+              delete window.__release;
+              resolve(body);
+              return new Promise(done => setTimeout(done, 0));
+            };
+          });
+        }
+        return response;
+      };
+    })()`);
+
+    /* T8：真实的转录变更触发 A 刷新，等 B 已打开再让 A 刷新完成 */
+    await openHistory('guard-a');
+    await holdResponse('/api/session');
+    appendHistory('guard-a', 'assistant', 'A 的迟到内容', 12000);
+    await waitFor('!!window.__release', 'A 的后台刷新响应');
+    await openHistory('guard-b');
+    await evaluate('window.__release()');
+    const history = await evaluate(`(() => {
+      const { sessionId, messages, contextTokens } = window.__cw.useStore.getState();
+      return { sessionId, messages, contextTokens };
+    })()`);
+    check('T8 A 的后台刷新不能覆盖 B 正文', history.sessionId === 'guard-b'
+      && history.messages.length === 2 && history.messages[1]?.blocks?.[0]?.text === '正文-guard-b');
+    check('T8 B 保持自己的 Token 用量', history.contextTokens === 2000, String(history.contextTokens));
+
+    /* T9：A 释放成功，等 B 真的收到流式文字再交付 A 的响应 */
+    await openHistory('guard-a');
+    await evaluate(`window.__cw.useStore.setState(s => ({ settings: { ...s.settings, extra: '' } }));
+      window.__cw.send('T9-A')`);
+    await waitFor(`((s) => s.procAlive && s.status === 'idle' && s.cost > 0)(window.__cw.useStore.getState())`, 'A 生成完毕');
+    await holdResponse('/api/close');
+    await click(`document.querySelector('header button[title^="释放后台"]')`);
+    await waitFor('!!window.__release', 'A 的释放响应');
+    await openHistory('guard-b');
+    const live = await evaluate(`new Promise((resolve, reject) => {
+      const store = window.__cw.useStore;
+      const timer = setTimeout(() => reject(new Error('没有收到 B 的流式正文')), 10000);
+      const unsubscribe = store.subscribe(async s => {
+        const msg = s.messages.at(-1);
+        const block = msg?.blocks?.at(-1);
+        if (msg?.role !== 'assistant' || block?.type !== 'text' || !block.text || block.done !== false) return;
+        unsubscribe();
+        await window.__release();
+        const current = store.getState();
+        const next = current.messages.at(-1);
+        const text = next?.blocks?.[msg.blocks.length - 1];
+        resolve({
+          running: current.sessionId === 'guard-b' && current.status === 'running' && current.procAlive && !!current.runningInfo,
+          streaming: next?.key === msg.key && text?.done === false && text.text.startsWith(block.text),
+          hint: current.hint.text,
+        });
+        clearTimeout(timer);
+      });
+      window.__cw.send('T9-B');
+    })`);
+    check('T9 A 的释放响应不结束 B 的回合', live.running);
+    check('T9 B 的正文保持流式追加状态', live.streaming);
+    check('T9 B 不显示 A 的释放提示', live.hint === '', live.hint);
 
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
     check('无 JS 异常', jsErrors.length === 0);

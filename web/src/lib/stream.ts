@@ -8,7 +8,7 @@
 import { api, ApiError, wsUrl } from './api';
 import { getState, nextKey, setState, useStore } from './store';
 import type { Block, ImageAttachment, Msg } from './types';
-import { persist, scheduleRefreshSessions, setHint } from './sessions';
+import { clearDeletedSession, persist, scheduleRefreshSessions, setHint } from './sessions';
 
 /* 当前流式回合的元数据（高频变化，不进 store；渲染数据按帧合批快照，仅脏块换新引用） */
 interface TurnMeta {
@@ -31,6 +31,7 @@ const toolBlocks = new Map<string, ToolBlock>();
 
 let es: WebSocket | null = null;
 let esChatId = '';
+let activitySeq = 0;
 
 function cancelScheduledPush() {
   if (pushRaf !== null) {
@@ -340,7 +341,10 @@ function handleEvent(d: Record<string, unknown>) {
   if (d.type === 'system') {
     if (d.subtype === 'init') {
       if (typeof d.session_id === 'string') setState({ sessionId: d.session_id });
-      if (typeof d.model === 'string') setState({ modelId: d.model });
+      if (typeof d.model === 'string' && d.model !== getState().modelId) {
+        setState({ modelId: d.model, contextWindow: 0 });
+      }
+      persist(); // 首轮未结束时刷新页面也能按正式 ID 接回原进程
     } else if (d.subtype === 'thinking_tokens') {
       if (turn && typeof (d as { tokens?: number }).tokens === 'number') {
         turn.thinkingTokens = (d as { tokens: number }).tokens;
@@ -387,13 +391,15 @@ export function connectChatSSE(): Promise<void> {
     let settled = false;
     const settle = () => { if (!settled) { settled = true; resolve(); } };
 
-    source.onopen = () => { setHint(''); settle(); };
+    source.onopen = () => { if (es === source) setHint(''); settle(); };
 
     source.onmessage = (ev) => {
+      if (es !== source || getState().chatId !== st.chatId) return;
       let msg: Record<string, unknown>;
       try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
       switch (msg.k) {
         case 'state':
+          if (msg.status === 'running' || msg.status === 'starting') activitySeq++;
           setState({
             status: (msg.status as 'idle') || 'idle',
             procAlive: typeof msg.procAlive === 'boolean' ? msg.procAlive : getState().procAlive,
@@ -405,6 +411,7 @@ export function connectChatSSE(): Promise<void> {
               ? (msg.permissionMode as string)
               : getState().mode,
             modelId: (msg.model as string) || getState().modelId,
+            contextWindow: msg.model && msg.model !== getState().modelId ? 0 : getState().contextWindow,
           });
           break;
         case 'ev':
@@ -433,7 +440,13 @@ export function connectChatSSE(): Promise<void> {
     };
 
     source.onerror = () => { /* close 紧随其后，统一在那里处理 */ };
-    source.onclose = () => {
+    source.onclose = (ev) => {
+      if (es === source && ev.reason === 'session-deleted') {
+        const id = getState().sessionId;
+        if (id) clearDeletedSession(id);
+        settle();
+        return;
+      }
       if (es === source && !getState().loginRequired) {
         setHint('事件流已断开，正在重连…', true);
         setTimeout(() => { if (es === source) void connectChatSSE(); }, 1500);
@@ -469,6 +482,7 @@ export async function send(text: string, explicitImages?: ImageAttachment[]) {
     ...(text.trim() ? [{ type: 'text' as const, text }] : []),
   ];
   const userMsg: Msg = { key: nextKey(), role: 'user', blocks: userBlocks };
+  activitySeq++;
   const rev0 = st.draftRevs[st.chatId] || 0; // 发送起点的草稿代际
   useStore.setState((s) => ({
     messages: [...s.messages, userMsg],
@@ -517,10 +531,10 @@ export async function send(text: string, explicitImages?: ImageAttachment[]) {
   } catch (e) {
     const err = e as ApiError;
     rollback(err.status === 409 ? err.message : '发送失败：' + err.message);
-    if (err.status !== 409) {
+    if (err.status !== 409 && getState().chatId === req.chatId) {
       // 409 是「服务端正忙」的明确拒绝，不影响进行中的回合；其他错误才置 error
-      setState({ status: 'error' });
       finishTurn(null);
+      setState({ status: 'error' });
     }
   }
 }
@@ -538,16 +552,20 @@ export async function stop() {
 export async function closeProcess() {
   const chatId = getState().chatId;
   if (!chatId) return;
+  const source = es;
+  const seq = activitySeq;
+  const stillCurrent = () => getState().chatId === chatId && es === source && activitySeq === seq;
   try {
     await api('/api/close', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chatId }),
     });
+    if (!stillCurrent()) return;
     if (turn) finishTurn(null);
     setState({ procAlive: false, status: 'idle', runningInfo: null });
     setHint('已释放后台 claude 进程（保留对话记录，下次发消息自动恢复）');
   } catch (e) {
-    setHint('释放进程失败：' + (e as Error).message, true);
+    if (stillCurrent()) setHint('释放进程失败：' + (e as Error).message, true);
   }
 }

@@ -33,13 +33,15 @@ function boot() {
 
   /* 恢复上次的会话状态 */
   const saved = LS.get<{
-    chatId: string; cwd: string; sessionId: string | null;
+    chatId: string; cwd: string; sessionId: string | null; recordKey?: string;
     mode: string; model: string; extra: string;
   } | null>('current', null);
   if (saved && saved.chatId) {
-    setState({ chatId: saved.chatId, cwd: saved.cwd, mode: saved.mode || getDefaultPerm() });
+    setState({ mode: saved.mode || getDefaultPerm() });
     if (saved.sessionId) {
-      void openSession({ id: saved.sessionId, cwd: saved.cwd });
+      void openSession({ id: saved.sessionId, cwd: saved.cwd, recordKey: saved.recordKey });
+    } else {
+      setState({ chatId: saved.chatId, cwd: saved.cwd });
     }
   }
 

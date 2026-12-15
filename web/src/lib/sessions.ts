@@ -14,6 +14,7 @@ export function persist() {
     chatId: s.chatId,
     cwd: s.cwd,
     sessionId: s.sessionId,
+    recordKey: s.recordKey,
     mode: s.mode,
     model: s.settings.model,
     extra: s.settings.extra,
@@ -47,6 +48,7 @@ function historySig(items: unknown[]): string {
 
 interface SessionData {
   id: string;
+  recordKey?: string;
   cwd: string;
   model?: string | null;
   contextTokens?: number;
@@ -58,20 +60,26 @@ function assignKeys(items: Array<Omit<Msg, 'key'>>): Msg[] {
 }
 
 let openSeq = 0;
+let reloadSeq = 0;
 
-export async function openSession(s: { id: string; cwd?: string }) {
+function sessionUrl(id: string, recordKey?: string) {
+  return '/api/session?id=' + encodeURIComponent(id) + (recordKey ? '&recordKey=' + encodeURIComponent(recordKey) : '');
+}
+
+export async function openSession(s: { id: string; cwd?: string; recordKey?: string }) {
   const st = getState();
   if (st.status === 'running' && !confirm('当前还有回复在进行，切换后原对话仍在后台跑。确定切换？')) return;
   const seq = ++openSeq;
   setHint('读取会话…');
   try {
-    const data = await api<SessionData>('/api/session?id=' + encodeURIComponent(s.id));
+    const data = await api<SessionData>(sessionUrl(s.id, s.recordKey));
     if (seq !== openSeq) return;
     const items = data.items || [];
     closeChatSSE();
     setState({
       chatId: 's:' + s.id,
       sessionId: s.id,
+      recordKey: data.recordKey,
       cwd: data.cwd || s.cwd || '',
       modelId: data.model || '',
       cost: 0,
@@ -92,7 +100,6 @@ export async function openSession(s: { id: string; cwd?: string }) {
   } catch (e) {
     if (seq !== openSeq) return;
     setHint('读取会话失败（记录可能已被清理）：' + (e as Error).message, true);
-    setState({ messages: [] });
   }
 }
 
@@ -102,8 +109,15 @@ export async function reloadOpenSession() {
   const st = getState();
   if (!st.sessionId || !st.chatId.startsWith('s:')) return;
   if (st.status === 'running' || st.status === 'starting') return;
+  const view = openSeq;
+  const seq = ++reloadSeq;
   try {
-    const data = await api<SessionData>('/api/session?id=' + encodeURIComponent(st.sessionId));
+    const data = await api<SessionData>(sessionUrl(st.sessionId, st.recordKey));
+    // 即便切回同一个 ID，也不能用旧请求覆盖刚打开的页面或新一轮的消息。
+    const current = getState();
+    if (view !== openSeq || seq !== reloadSeq || current.chatId !== st.chatId
+      || current.sessionId !== st.sessionId || current.messages !== st.messages
+      || current.status === 'running' || current.status === 'starting') return;
     const items = data.items || [];
     const sig = historySig(items);
     if (sig === st.histSig) return;
@@ -141,6 +155,7 @@ export function startNewChat(cwdRaw: string) {
     chatId: 'n:' + Math.random().toString(36).slice(2, 10),
     cwd,
     sessionId: null,
+    recordKey: undefined,
     cost: 0,
     contextTokens: 0,
     contextWindow: 0,
@@ -158,13 +173,13 @@ export function startNewChat(cwdRaw: string) {
 }
 
 /* 重命名会话（空字符串恢复自动标题） */
-export async function renameSession(id: string, title: string) {
+export async function renameSession({ id, recordKey }: SessionMeta, title: string) {
   const clean = title.trim();
   try {
     await api('/api/session/rename', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, title: clean }),
+      body: JSON.stringify({ id, recordKey, title: clean }),
     });
     await loadSessions();
   } catch (e) {
@@ -172,40 +187,33 @@ export async function renameSession(id: string, title: string) {
   }
 }
 
-/* 删除历史会话（若当前正打开该会话则清空视图回到欢迎页） */
-export async function deleteSession(id: string) {
+// 本页删除和其他设备删除均返回欢迎页，避免旧页面自动重连到已删除的会话。
+export function clearDeletedSession(id: string) {
+  const st = getState();
+  const sessions = st.sessions.filter((s) => s.id !== id);
+  if (st.sessionId !== id && st.chatId !== 's:' + id) {
+    setState({ sessions });
+    return;
+  }
+  openSeq++;
+  closeChatSSE();
+  setState({
+    chatId: '', cwd: '', sessionId: null, recordKey: undefined, modelId: '',
+    cost: 0, contextTokens: 0, contextWindow: 0, status: 'idle', procAlive: false,
+    runningInfo: null, messages: [], histSig: '', sessions,
+    hint: { text: '会话已删除', isErr: false },
+  });
+  persist();
+}
+
+export async function deleteSession({ id, recordKey }: SessionMeta) {
   try {
     await api('/api/session/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({ id, recordKey }),
     });
-    const st = getState();
-    const isCurrent = st.sessionId === id || st.chatId === 's:' + id;
-    if (isCurrent) {
-      openSeq++;
-      closeChatSSE();
-      setState({
-        chatId: '',
-        sessionId: null,
-        cost: 0,
-        contextTokens: 0,
-        contextWindow: 0,
-        status: 'idle',
-        procAlive: false,
-        runningInfo: null,
-        messages: [],
-        histSig: '',
-        sessions: st.sessions.filter((s) => s.id !== id),
-        hint: { text: '会话已删除', isErr: false },
-      });
-      persist();
-    } else {
-      setState({
-        sessions: st.sessions.filter((s) => s.id !== id),
-        hint: { text: '会话已删除', isErr: false },
-      });
-    }
+    clearDeletedSession(id);
     void loadSessions();
   } catch (e) {
     setHint('删除会话失败：' + (e as Error).message, true);
