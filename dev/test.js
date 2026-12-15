@@ -57,6 +57,16 @@ async function postChat(chatId, text, extra = {}, base = BASE, forwardedHeaders 
   return { status: res.status, body };
 }
 
+async function getDelivery(chatId, { requestId, deliveryEpoch }) {
+  const res = await fetch(BASE + '/api/delivery', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+    body: JSON.stringify({ chatId, requestId, deliveryEpoch }),
+  });
+  if (!res.ok) throw new Error('查询投递回执失败 HTTP ' + res.status);
+  return res.json();
+}
+
 /* mock 进程记录（JSONL）：每次调用读全文件，返回 {event,...} 数组 */
 function readMockLog() {
   try {
@@ -136,6 +146,17 @@ function argvHas(argv, flag, value) {
 }
 
 async function main() {
+  /* 小容量回执表模拟换代，不让被淘汰的编号重新变成可执行的新消息。 */
+  {
+    const ledger = require('../server/delivery').createDeliveryLedger(1);
+    const id = { chatId: 'one', requestId: 'first', deliveryEpoch: ledger.epoch };
+    ledger.reserve(id);
+    const second = ledger.reserve({ ...id, requestId: 'second' });
+    check('回执换代后旧编号状态未知，不能重复受理',
+      second.status === 'unknown' && ledger.epoch !== id.deliveryEpoch
+      && ledger.reserve(id).status === 'unknown' && ledger.reserve({ ...id, deliveryEpoch: ledger.epoch }).status === 'new');
+  }
+
   /* 信任边界的纯输入测试：不依赖操作系统能否绑定非回环网卡。 */
   const authSource = fs.readFileSync(path.join(ROOT, 'server/auth.js'), 'utf8');
   for (const mode of ['none', 'loopback', 'cloudflare']) {
@@ -536,6 +557,46 @@ async function main() {
       fs.rmSync(evilDir, { recursive: true, force: true });
     }
 
+    /* ================= 投递回执：同一编号只受理、执行和广播一次 ================= */
+    const { deliveryEpoch } = JSON.parse((await get('/api/bootstrap')).body);
+    {
+      const c = 'n:delivery-test';
+      const key = { deliveryEpoch, requestId: '1-2-3-4' };
+      const stale = { ...key, deliveryEpoch: 'expired' };
+      const unknown = await getDelivery(c, stale);
+      const blocked = await postChat(c, 'D-过期', stale);
+      check('过期编号查询为未知，发送被拒并返回新代号', !!deliveryEpoch
+        && unknown.status === 'unknown' && unknown.deliveryEpoch === deliveryEpoch
+        && blocked.status === 409 && blocked.body.deliveryEpoch === deliveryEpoch);
+      check('只传编号不能降级成旧版请求',
+        (await postChat(c, 'D-字段不完整', { requestId: key.requestId })).status === 400);
+
+      const otherChat = 'n:delivery-other';
+      const sealed = await getDelivery(otherChat, key);
+      const late = await postChat(otherChat, 'D-迟到', key);
+      check('查询先到后，迟到的原消息不再受理', sealed.status === 'rejected' && late.status === 409);
+
+      const s = openChatStream(c);
+      await waitFor(() => s.states.length > 0, 5000, '回执测试建立连接');
+      const payload = { ...key, images: [{ mediaType: 'image/png', data: 'YWJj' }] };
+      const pair = await Promise.all([postChat(c, 'D-图文', payload), postChat(c, 'D-图文', payload)]);
+      check('另一会话可用同一编号，并发重复均回放成功', pair.every(r => r.status === 200 && r.body.ok));
+      await waitFor(() => s.results === 1 && s.states.at(-1) === 'idle', 15000, '回执原消息完成');
+      const accepted = await getDelivery(c, key);
+      const repeat = await postChat(c, 'D-图文', payload);
+      check('首轮 init 后回执可找回正式会话，空闲重放不再执行',
+        accepted.status === 'accepted' && accepted.sessionId && accepted.sessionId === s.inits[0]?.session_id
+        && repeat.body.ok && repeat.body.sessionId === accepted.sessionId);
+      check('另一会话的拒绝状态不变', (await getDelivery(otherChat, key)).status === 'rejected');
+      const next = await postChat(c, 'D-下一条', { ...key, requestId: '5-6-7-8' });
+      await waitFor(() => s.results >= 2, 15000, '新编号发送完成');
+      const delivered = readMockLog().filter(r => r.event === 'msg' && r.text.startsWith('D-'));
+      check('新编号正常执行，原消息只写入一次、只广播一次', next.status === 200
+        && delivered.map(r => r.text).join('|') === 'D-图文|D-下一条'
+        && delivered[0].images?.length === 1 && s.userMessages.length === 2);
+      s.close();
+    }
+
     /* ================= 场景 1：权限变更（空闲）→ 新进程 + 新权限 + resume ================= */
     {
       const c1 = 'perm-' + Date.now();
@@ -594,7 +655,10 @@ async function main() {
       await postChat(c, 'RW-A', { permissionMode: 'bypassPermissions', extraArgs: '--mock-hang-exit' });
       await waitFor(() => s.results >= 1, 15000, 'S2b 第一轮');
 
-      await postChat(c, 'RW-B', { permissionMode: 'plan', extraArgs: '--mock-hang-exit' }); // 触发重启（旧进程挂住）
+      const pending = { permissionMode: 'plan', extraArgs: '--mock-hang-exit', deliveryEpoch, requestId: 'rw-b' };
+      await postChat(c, 'RW-B', pending); // 触发重启（旧进程挂住）
+      check('S2b 重启排队中的消息已受理，同编号不会再次入队',
+        (await getDelivery(c, pending)).status === 'accepted' && (await postChat(c, 'RW-B', pending)).body.ok);
       await sleep(400);
       const rej = await postChat(c, 'RW-C', { permissionMode: 'bypassPermissions' });      // 重启等待中追加
       check('S2b 重启等待中追加请求被拒（409）', rej.status === 409, `HTTP ${rej.status}`);
@@ -615,18 +679,21 @@ async function main() {
       await postChat(c3, 'B1-慢消息', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.text.length > 0, 10000, 'S3 开始流式');
 
-      const rej = await postChat(c3, 'B2-应被拒', { permissionMode: 'plan' });
+      const rejected = { permissionMode: 'plan', deliveryEpoch, requestId: 'b2' };
+      const rej = await postChat(c3, 'B2-应被拒', rejected);
       check('S3 忙时改配置返回 409', rej.status === 409, `HTTP ${rej.status}`);
       check('S3 拒绝原因明确', /稍后重发|未执行/.test(rej.body.error || ''), rej.body.error || '');
 
       await waitFor(() => s.results >= 1, 15000, 'S3 第一轮完成');
+      check('S3 拒绝回执在空闲后保留，迟到重放仍不执行', (await getDelivery(c3, rejected)).status === 'rejected'
+        && (await postChat(c3, 'B2-应被拒', rejected)).status === 409);
       await sleep(1500); // 等一拍，确认被拒消息没有被偷偷执行
       const log = logSince(null).filter((r) => r.event === 'msg');
       check('S3 被拒消息从未进入任何进程', !log.some((r) => r.text === 'B2-应被拒'), `msg 记录 ${log.length} 条`);
       check('S3 原消息正常完成', s.results === 1 && s.resultTexts[0].length > 0, `results=${s.results}`);
 
       // 空闲后重发 → 正常走重启路径
-      await postChat(c3, 'B3-重发', { permissionMode: 'plan' });
+      await postChat(c3, 'B3-重发', { ...rejected, requestId: 'b3' });
       await waitFor(() => s.results >= 2, 15000, 'S3 重发完成');
       const iLast = s.inits[s.inits.length - 1];
       check('S3 重发后新进程带 plan', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
