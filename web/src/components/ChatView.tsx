@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, FolderOpen } from 'lucide-react';
-import { Virtuoso } from 'react-virtuoso';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { setState, useStore } from '@/lib/store';
 import { belongsTo } from '@/lib/delivery';
 import type { Msg } from '@/lib/types';
@@ -99,9 +99,21 @@ function MessageList({ messages, liveKey, scrollSlot, target }: ListProps) {
   const [index] = useState(() => target ? messages.findIndex(m => m.key === target.key) : -1);
   const { scrollerRef, onHeightChange, atBottom, jump } = useBottomFollow(index >= 0);
   const located = useRef(false);
+  const list = useRef<VirtuosoHandle>(null);
+  const [returned, setReturned] = useState(false);
+  const returnToBottom = () => {
+    if (target && !returned) {
+      // 保留测量好的行高，长回复不能靠重新挂载列表来猜测底部的位置。
+      located.current = true;
+      setReturned(true);
+      list.current?.scrollToIndex({ index: 'LAST', align: 'end' });
+    }
+    jump();
+  };
   return (
     <>
       <Virtuoso
+        ref={list}
         scrollerRef={scrollerRef}
         className="h-full overscroll-contain"
         data={messages}
@@ -109,7 +121,7 @@ function MessageList({ messages, liveKey, scrollSlot, target }: ListProps) {
         totalListHeightChanged={onHeightChange}
         itemContent={(_, msg) => (
           <ErrorBoundary key={msg.key} message="这条消息暂时无法显示，其他消息和输入框仍可使用。">
-            {target?.key === msg.key ? (
+            {!returned && target?.key === msg.key ? (
               <SearchTarget match={target.match} located={located}>
                 <MessageItem msg={msg} live={liveKey === msg.key} />
               </SearchTarget>
@@ -121,7 +133,7 @@ function MessageList({ messages, liveKey, scrollSlot, target }: ListProps) {
       {!atBottom && scrollSlot && createPortal(
         <button
           type="button" title="回到底部" aria-label="回到底部"
-          onClick={target ? () => setState({ searchTarget: undefined }) : jump}
+          onClick={returnToBottom}
           className="return-to-bottom flex h-7 max-md:h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs text-primary hover:bg-accent"
         >
           <ArrowDown size={16} /> <span>回到底部</span>

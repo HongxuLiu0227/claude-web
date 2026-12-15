@@ -22,10 +22,14 @@ module.exports = async function messageSearchChecks({
     const el = ${target};
     if (${state}.sessionId !== '${id}' || !el?.textContent.includes('${text}')) return false;
     const r = el.getBoundingClientRect(), view = ${scroll}.getBoundingClientRect();
-    return r.height > 0 && r.top >= view.top - 1 && r.bottom <= view.bottom + 1;
+    return !!el.innerText && r.height > 0 && r.top >= view.top - 1 && r.bottom <= view.bottom + 1;
   })()`;
 
   const keyword = '图谱 V2.1[Fast]';
+  appendHistory('search-single', 'user', '海边旅行');
+  appendHistory('search-single', 'assistant', Array.from({ length: 48 }, (_, i) =>
+    i === 23 ? '第 24 段 · 目的地是**海盐**小镇。' : `第 ${i + 1} 段 · 沿着海岸线前行，记下沿途的风景。`
+  ).join('\n\n'));
   appendHistory('search-short', 'user', '短篇笔记');
   appendHistory('search-short', 'assistant', '短篇摘要 ' + keyword);
   appendHistory('search-long', 'user', '长篇手册');
@@ -116,6 +120,22 @@ module.exports = async function messageSearchChecks({
   await send_('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
   await waitFor("!document.querySelector('aside')", '切换到手机侧栏');
   await tap('button[title="会话列表"]');
+  await waitFor(`!!${input}`, '手机搜索框');
+  await search('海盐');
+  await tap(hit('search-single:1'));
+  await waitFor(`(() => {
+    const mark = ${target}?.querySelector('strong');
+    if (${find('aside')} || mark?.innerText !== '海盐') return false;
+    const r = mark.getBoundingClientRect(), view = ${scroll}.getBoundingClientRect();
+    return r.top >= view.top && r.bottom <= view.bottom;
+  })()`, '手机定位到单条长回复第 24 段');
+  await tap(bottom);
+  await waitFor(`${scroll}.innerText.includes('第 48 段') && !${find(bottom)}`, '长回复返回末段');
+  check('手机单条长回复定位后可以直接回到末段',
+    await evaluate(`${scroll}.scrollHeight - ${scroll}.scrollTop - ${scroll}.clientHeight < 6`));
+  await tap('button[title="会话列表"]');
+  await waitFor(`!!${input}`, '再次打开手机搜索框');
+  await search(keyword.toLowerCase());
   await tap(hit('search-short:1'));
   await waitFor(`!${find('aside')} && ${visible('search-short', '短篇摘要')}`, '点搜索结果收起抽屉并定位短记录');
   check('手机打开另一条搜索结果，草稿没有串到短会话', (await draftValue()) === '');
