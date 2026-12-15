@@ -3,6 +3,7 @@
  * 做历史列表（带 mtime 缓存）、单会话回放解析、以及 fs.watch 变更监听。 */
 const fs = require('fs');
 const path = require('path');
+const { StringDecoder } = require('node:string_decoder');
 const { createHash } = require('crypto');
 const { PROJECTS_DIR, DATA_DIR } = require('./config');
 const { broadcastSessionsChanged } = require('./channel');
@@ -248,8 +249,44 @@ function scanSessions() {
   return out;
 }
 
+// 分块读取，不把整份带图或工具输出的转录一次性载入。尾行即便没有换行也和回放一致。
+function* transcriptLines({ file, st }, cancelled) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const current = fs.fstatSync(fd);
+    if (st.dev !== current.dev || st.ino !== current.ino || st.size !== current.size
+        || st.ctimeMs !== current.ctimeMs) throw new Error('记录已变更');
+    const buf = Buffer.allocUnsafe(Math.min(256 * 1024, st.size));
+    const decoder = new StringDecoder('utf8');
+    let tail = '';
+    let remaining = st.size;
+    while (remaining > 0) {
+      if (cancelled && Atomics.load(cancelled, 0)) return;
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, remaining));
+      if (!n) throw new Error('记录已截断');
+      remaining -= n;
+      const parts = decoder.write(buf.subarray(0, n)).split('\n');
+      parts[0] = tail + parts[0];
+      tail = parts.pop();
+      yield* parts;
+    }
+    yield tail + decoder.end();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** 搜索和导出共用回放的过滤、合并规则，只保存文本和其他块的占位信息。 */
+function readTextTranscript(record, cancelled) {
+  const meta = { msgs: 0 };
+  const { items, cwd } = parseTranscriptDetail(transcriptLines(record, cancelled), meta);
+  if (cancelled && Atomics.load(cancelled, 0)) return null;
+  if (meta.sessionId && meta.sessionId !== record.id) return null;
+  return { items, cwd, title: meta.title || meta.firstUser || '(无标题)' };
+}
+
 /** 单次遍历转录内容：抽出前端渲染条目、工作目录、最新模型与最新一轮上下文 token 水位 */
-function parseTranscriptDetail(lines, searchMeta) {
+function parseTranscriptDetail(lines, textMeta) {
   const items = [];
   const toolIndex = new Map();
   let lastAssistantId = null;
@@ -261,8 +298,8 @@ function parseTranscriptDetail(lines, searchMeta) {
     if (!line || line[0] !== '{') continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
-    // 搜索在同一次遍历中提取标题，复用下面的消息合并与过滤规则，确保定位下标一致。
-    if (searchMeta) consumeMetaRecord(searchMeta, o);
+    // 读取文本时同时提取标题，避免额外遍历转录。
+    if (textMeta) consumeMetaRecord(textMeta, o);
     if (!cwd && typeof o.cwd === 'string' && o.cwd) cwd = o.cwd;
     if (o.isSidechain || (o.isMeta && o.type === 'assistant')) continue;
     const ts = o.timestamp || null;
@@ -286,14 +323,14 @@ function parseTranscriptDetail(lines, searchMeta) {
         if (!b) continue;
         if (b.type === 'tool_result') {
           const blk = toolIndex.get(b.tool_use_id);
-          const text = searchMeta && blk ? '' : contentToText(b.content);
+          const text = textMeta && blk ? '' : contentToText(b.content);
           if (blk) { blk.result = text; blk.isError = !!b.is_error; }
           else if (text.trim()) items.push({ role: 'system', text: '工具输出：' + text.slice(0, 400) });
         } else if (b.type === 'image' && b.source && b.source.type === 'base64') {
           const mediaType = String(b.source.media_type || '').toLowerCase();
           const data = typeof b.source.data === 'string' ? b.source.data.replace(/[\r\n\s]+/g, '') : '';
           if (SAFE_IMAGE_TYPES.has(mediaType) && data && /^[A-Za-z0-9+/=]+$/.test(data)) {
-            blocks.push({ type: 'image', mediaType, data: searchMeta ? '' : data });
+            blocks.push({ type: 'image', mediaType, data: textMeta ? '' : data });
           }
         } else if (b.type === 'text') {
           if (typeof b.text === 'string' && b.text.trim()) texts.push(b.text);
@@ -323,9 +360,9 @@ function parseTranscriptDetail(lines, searchMeta) {
       for (const b of msg.content) {
         if (!b) continue;
         if (b.type === 'text' && b.text) item.blocks.push({ type: 'text', text: b.text });
-        else if (b.type === 'thinking' && b.thinking) item.blocks.push({ type: 'thinking', text: searchMeta ? '' : b.thinking });
+        else if (b.type === 'thinking' && b.thinking) item.blocks.push({ type: 'thinking', text: textMeta ? '' : b.thinking });
         else if (b.type === 'tool_use') {
-          const blk = { type: 'tool_use', id: b.id, name: b.name, input: searchMeta ? null : b.input };
+          const blk = { type: 'tool_use', id: b.id, name: b.name, input: textMeta ? null : b.input };
           item.blocks.push(blk);
           toolIndex.set(b.id, blk);
         }
@@ -370,7 +407,7 @@ function resolveTranscript(id, expectedKey) {
     const key = recordKey(file, st);
     if (expectedKey != null && key !== expectedKey) return conflict;
     if (parseTranscriptMeta(file, st).sessionId !== id) return conflict;
-    found = { id, file, recordKey: key };
+    found = { id, file, st, recordKey: key };
   }
   return found || { status: 404, error: '找不到该会话记录' };
 }
@@ -451,5 +488,5 @@ function watchTranscripts() {
 
 module.exports = {
   scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts,
-  listTranscriptFiles, loadCustomTitles, parseTranscriptDetail,
+  listTranscriptFiles, loadCustomTitles, readTextTranscript,
 };

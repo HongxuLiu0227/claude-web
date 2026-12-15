@@ -1,8 +1,6 @@
 'use strict';
-const fs = require('node:fs');
-const { StringDecoder } = require('node:string_decoder');
 const { parentPort } = require('node:worker_threads');
-const { listTranscriptFiles, loadCustomTitles, parseTranscriptDetail } = require('./transcripts');
+const { listTranscriptFiles, loadCustomTitles, readTextTranscript } = require('./transcripts');
 const { loadSessionFlags } = require('./session-flags');
 
 const PAGE_SIZE = 30;
@@ -10,43 +8,15 @@ const CACHE_LIMIT = 32 * 1024 * 1024;
 const cache = new Map();
 let cacheBytes = 0;
 
-// 分块读取，不把整份带图或工具输出的转录一次性载入。尾行即便没有换行也和回放一致。
-function* lines({ file, st }, cancelled) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-  try {
-    const current = fs.fstatSync(fd);
-    if (st.dev !== current.dev || st.ino !== current.ino || st.size !== current.size
-        || st.ctimeMs !== current.ctimeMs) throw new Error('记录已变更');
-    const buf = Buffer.allocUnsafe(Math.min(256 * 1024, st.size));
-    const decoder = new StringDecoder('utf8');
-    let tail = '';
-    let remaining = st.size;
-    while (remaining > 0) {
-      if (Atomics.load(cancelled, 0)) return;
-      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, remaining));
-      if (!n) throw new Error('记录已截断');
-      remaining -= n;
-      const parts = decoder.write(buf.subarray(0, n)).split('\n');
-      parts[0] = tail + parts[0];
-      tail = parts.pop();
-      yield* parts;
-    }
-    yield tail + decoder.end();
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 // 只缓存可搜索文本，其余块仍参与回放下标计算。按文件标识、时间和大小失效。
 function project(record, cancelled) {
-  const { id, st, recordKey } = record;
+  const { st, recordKey } = record;
   const version = [recordKey, st.size, st.ctimeMs, st.mtimeMs].join(':');
   const cached = cache.get(version);
   if (cached) return cached;
-  const meta = { msgs: 0 };
-  const { items, cwd } = parseTranscriptDetail(lines(record, cancelled), meta);
-  if (Atomics.load(cancelled, 0) || (meta.sessionId && meta.sessionId !== id)) return null;
-  const title = meta.title || meta.firstUser || '(无标题)';
+  const detail = readTextTranscript(record, cancelled);
+  if (!detail) return null;
+  const { items, cwd, title } = detail;
   const messages = [];
   let bytes = 256 + 2 * (title.length + cwd.length);
   for (let index = items.length - 1; index >= 0; index--) {

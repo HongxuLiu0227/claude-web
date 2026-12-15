@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Ellipsis, LoaderCircle, Pencil, Pin, PinOff, Star, StarOff, Trash2 } from 'lucide-react';
+import { Ellipsis, FileDown, LoaderCircle, Pencil, Pin, PinOff, Star, StarOff, Trash2 } from 'lucide-react';
 import { DropdownMenu } from 'radix-ui';
 import type { SessionMeta } from '@/lib/types';
 
@@ -9,15 +9,17 @@ interface Props {
   onPin: () => void;
   onFavorite: () => void;
   onRename: () => void;
+  onExport: (trigger: HTMLButtonElement | null) => void;
   onDelete: () => void;
 }
 
 const itemClass = 'flex min-h-9 max-lg:min-h-11 items-center gap-2.5 rounded-lg px-3 text-[13px] outline-none data-highlighted:bg-accent data-disabled:opacity-50';
 
-export function SessionActions({ session, saving, onPin, onFavorite, onRename, onDelete }: Props) {
+export function SessionActions({ session, saving, onPin, onFavorite, onRename, onExport, onDelete }: Props) {
   const [confirming, setConfirming] = useState(false);
   const confirmation = useRef<HTMLDivElement>(null);
   const moveFocus = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const pin = session.pinnedAt ? '取消置顶' : '置顶会话';
   const favorite = session.favorite ? '取消收藏' : '收藏会话';
   const PinIcon = session.pinnedAt ? PinOff : Pin;
@@ -53,6 +55,7 @@ export function SessionActions({ session, saving, onPin, onFavorite, onRename, o
   return (
     <DropdownMenu.Root onOpenChange={open => { if (open) moveFocus.current = false; }}>
       <DropdownMenu.Trigger
+        ref={trigger}
         type="button" title="会话操作" aria-label={`会话操作，${session.title}`} disabled={saving}
         className="grid size-8 max-lg:size-11 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-background hover:text-foreground data-[state=open]:bg-background data-[state=open]:text-primary"
       >
@@ -75,6 +78,11 @@ export function SessionActions({ session, saving, onPin, onFavorite, onRename, o
             onSelect={() => { moveFocus.current = true; onRename(); }}>
             <Pencil size={15} /> 重命名会话
           </DropdownMenu.Item>
+          <DropdownMenu.Item title="导出 Markdown" className={itemClass} disabled={!session.recordKey}
+            onSelect={() => { moveFocus.current = true; onExport(trigger.current); }}>
+            <FileDown size={15} /> 导出 Markdown
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator className="mx-1 my-1 h-px bg-border" />
           <DropdownMenu.Item title="删除会话" className={itemClass + ' text-destructive'}
             onSelect={() => { moveFocus.current = true; setConfirming(true); }}>
             <Trash2 size={15} /> 删除会话

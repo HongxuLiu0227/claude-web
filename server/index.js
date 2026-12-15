@@ -4,6 +4,7 @@
  *   GET  /api/sessions          历史会话列表
  *   POST /api/sessions/search   历史消息全文搜索 {query,favoritesOnly?,offset?}
  *   GET  /api/session?id=       单个会话回放
+ *   POST /api/session/export    导出 Markdown {id,recordKey}
  *   POST /api/session/flags     设置置顶或收藏 {id,recordKey,pinned?,favorite?}
  *   WS   /api/events            单个 chat 的事件流（WebSocket）
  *   WS   /api/sessions/events   全局列表变化通知（WebSocket）
@@ -27,6 +28,7 @@ const {
 const { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
 const { loadSessionFlags, setSessionFlags } = require('./session-flags');
 const { searchMessages } = require('./search');
+const { exportSession } = require('./export');
 const {
   CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
@@ -196,6 +198,9 @@ app.get('/api/session', (req, res) => {
   if (!data) return res.status(404).json({ error: '找不到该会话记录' });
   res.json(data);
 });
+
+/* 仅返回当前记录的 Markdown 快照，由浏览器保存文件。 */
+app.post('/api/session/export', exportSession);
 
 /* --- 重命名历史会话（自定义标题落盘 ~/.claude-web/titles.json，不改动原 .jsonl） --- */
 app.post('/api/session/rename', (req, res) => {

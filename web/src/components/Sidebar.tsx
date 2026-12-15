@@ -8,6 +8,7 @@ import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
 import { SessionActions } from './SessionActions';
+import { ExportDialog, type ExportTarget } from './ExportDialog';
 import { MessageResults } from './MessageResults';
 
 function timeAgo(ms: number): string {
@@ -108,6 +109,7 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
   const favoritesOnly = useStore(s => s.favoritesOnly);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
+  const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
 
   // 仅调整侧栏的显示顺序，最近工作目录等其他地方仍按原来的更新时间排序。
   const { groups, favorites } = useMemo(() => {
@@ -329,6 +331,9 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
                     onPin={() => void changeFlag(s, { pinned: !s.pinnedAt })}
                     onFavorite={() => void changeFlag(s, { favorite: !s.favorite })}
                     onRename={() => { setEditingId(key); setEditValue(s.title); }}
+                    onExport={trigger => {
+                      if (s.recordKey) setExportTarget({ id: s.id, recordKey: s.recordKey, trigger });
+                    }}
                     onDelete={() => void deleteSession(s)}
                   />
                 </div>
@@ -339,6 +344,7 @@ function SidebarContent({ saving, flagError, setFlagError, changeFlag }: ReturnT
       </div>
 
       )}
+      {exportTarget && <ExportDialog target={exportTarget} onClose={() => setExportTarget(null)} />}
       <div className="sidebar-version shrink-0 px-4 py-2 border-t border-border text-[11px] text-muted-foreground truncate" title={boot?.claude}>
         {boot?.claudeVersion
           ? `Claude Code ${boot.claudeVersion.replace(' (Claude Code)', '')}`
