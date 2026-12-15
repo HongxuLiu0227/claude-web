@@ -54,6 +54,7 @@ interface Store {
    * 不覆盖其他会话的输入；draftRevs 是用户输入代际，防止回滚覆盖后来输入的内容 */
   drafts: Record<string, string>;
   draftImages: Record<string, ImageAttachment[]>;
+  pendingImages: Record<string, number>; // 按会话预留正在读取、缩放的附件名额
   draftRevs: Record<string, number>;
   previewImage: string | null; // 点击图片放大预览的 DataURL
   loginRequired: boolean; // 服务端要求密码登录（远程访问模式），弹登录框并暂停重连
@@ -90,6 +91,7 @@ export const useStore = create<Store>(() => {
     theme: 'dark',
     drafts: {},
     draftImages: {},
+    pendingImages: {},
     draftRevs: {},
     previewImage: null,
     loginRequired: false,

@@ -20,13 +20,14 @@ export function Composer() {
   const chatId = useStore((s) => s.chatId);
   const draft = useStore((s) => s.drafts[s.chatId] || '');
   const images = useStore((s) => s.draftImages[s.chatId] ?? EMPTY_IMAGES);
+  const pending = useStore((s) => s.pendingImages[s.chatId] || 0);
   const [composing, setComposing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const running = status === 'running' || status === 'starting';
-  const canSend = Boolean(draft.trim() || images.length);
+  const canSend = !pending && Boolean(draft.trim() || images.length);
 
   const setDraft = (v: string) => {
     useStore.setState((s) => ({
@@ -54,7 +55,7 @@ export function Composer() {
     }
     const targetChatId = getState().chatId;
     const existing = getState().draftImages[targetChatId] || [];
-    const remain = MAX_IMAGES - existing.length;
+    const remain = MAX_IMAGES - existing.length - (getState().pendingImages[targetChatId] || 0);
     if (remain <= 0) {
       setHint(`单条消息最多附加 ${MAX_IMAGES} 张图片`, true);
       return;
@@ -64,18 +65,25 @@ export function Composer() {
       setHint(`已达上限（最多 ${MAX_IMAGES} 张），其余图片已忽略`, true);
     }
     const added: ImageAttachment[] = [];
+    useStore.setState((s) => ({
+      pendingImages: { ...s.pendingImages, [targetChatId]: (s.pendingImages[targetChatId] || 0) + slice.length },
+    }));
     for (const f of slice) {
       try {
         added.push(await fileToImageAttachment(f));
       } catch (e) {
-        setHint((e as Error).message, true);
+        if (targetChatId === getState().chatId) setHint((e as Error).message, true);
       }
     }
-    if (!added.length) return;
     useStore.setState((s) => {
+      const pendingImages = { ...s.pendingImages };
+      pendingImages[targetChatId] -= slice.length;
+      if (!pendingImages[targetChatId]) delete pendingImages[targetChatId];
+      if (!added.length) return { pendingImages };
       const cur = s.draftImages[targetChatId] || [];
       const merged = [...cur, ...added].slice(0, MAX_IMAGES);
       return {
+        pendingImages,
         draftImages: { ...s.draftImages, [targetChatId]: merged },
         draftRevs: { ...s.draftRevs, [targetChatId]: (s.draftRevs[targetChatId] || 0) + 1 },
       };
@@ -91,10 +99,9 @@ export function Composer() {
   }, [draft]);
 
   const doSend = async () => {
-    const value = draft.trim();
-    if (!value && !images.length) return;
+    if (chatId !== getState().chatId || !canSend) return;
     // draft 与 draftImages 由 send() 统一清空/恢复
-    await send(value, images);
+    await send(draft.trim());
   };
 
   return (
@@ -207,6 +214,9 @@ export function Composer() {
               <ImagePlus size={15} />
             </button>
 
+            {pending > 0 && (
+              <span role="status" className="text-xs text-muted-foreground">正在处理 {pending} 张图片…</span>
+            )}
             {running ? (
               <button
                 type="button"

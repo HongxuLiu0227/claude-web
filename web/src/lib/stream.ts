@@ -323,11 +323,13 @@ function finishTurn(res: Record<string, unknown> | null) {
   if (res) {
     if (typeof res.total_cost_usd === 'number') setState({ cost: res.total_cost_usd });
     if (typeof res.session_id === 'string') setState({ sessionId: res.session_id });
-    if (res.modelUsage && typeof res.modelUsage === 'object') {
-      const entries = Object.values(res.modelUsage as Record<string, Record<string, unknown>>);
-      const cw = Number(entries[0]?.contextWindow) || 0;
-      if (cw > 0) setState({ contextWindow: cw });
-    }
+    // 辅助模型可能排在主模型之前，不能按返回顺序决定上下文窗口。
+    const usage = (res.modelUsage || {}) as Record<string, { contextWindow?: number }>;
+    const { modelId, settings } = getState();
+    const entries = Object.values(usage);
+    const main = usage[modelId] ?? usage[settings.model] ?? (entries.length === 1 ? entries[0] : undefined);
+    const windowSize = Number(main?.contextWindow);
+    setState({ contextWindow: Number.isFinite(windowSize) && windowSize > 0 ? windowSize : 0 });
     if (res.is_error) appendNotice('出错了：' + String(res.result || ''), true);
   }
   persist();
@@ -461,6 +463,7 @@ export function connectChatSSE(): Promise<void> {
 /* ---- 发送 / 停止 ---- */
 export async function send(text: string, explicitImages?: ImageAttachment[]) {
   const st = getState();
+  if (st.pendingImages[st.chatId]) return;
   const imgs = explicitImages ?? (st.draftImages[st.chatId] || []);
   if ((!text.trim() && !imgs.length) || st.status === 'running' || st.status === 'starting') return;
   if (!st.chatId || !st.cwd) { setState({ newChatOpen: true }); return; }
@@ -476,6 +479,15 @@ export async function send(text: string, explicitImages?: ImageAttachment[]) {
     model: st.settings.model,
     extraArgs: st.settings.extra,
   };
+
+  // 与服务端的 JSON 请求体限制一致，计算 base64、UTF-8 文字和外层字段的总字节数。
+  // 在清空草稿和显示乐观气泡之前拒绝，直接复用序列化结果发送。
+  const body = JSON.stringify(req);
+  const limit = st.boot?.maxMessageBytes ?? 32 * 1024 * 1024;
+  if (body.length > limit || (body.length * 3 > limit && new Blob([body]).size > limit)) {
+    setHint(`消息编码后超过 ${limit / 1024 / 1024} MiB，请减少图片或缩短文字后重试。`, true);
+    return;
+  }
 
   const userBlocks: Block[] = [
     ...imgs.map((im): Block => ({ type: 'image', mediaType: im.mediaType, data: im.data })),
@@ -526,7 +538,7 @@ export async function send(text: string, explicitImages?: ImageAttachment[]) {
     await api('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req),
+      body,
     });
   } catch (e) {
     const err = e as ApiError;

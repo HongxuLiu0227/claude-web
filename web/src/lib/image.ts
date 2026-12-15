@@ -28,6 +28,7 @@ function readAsDataUrl(file: Blob): Promise<string> {
     const r = new FileReader();
     r.onload = () => resolve(String(r.result || ''));
     r.onerror = () => reject(new Error('读取图片失败'));
+    r.onabort = () => reject(new Error('已取消读取图片'));
     r.readAsDataURL(file);
   });
 }

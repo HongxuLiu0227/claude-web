@@ -55,7 +55,14 @@ app.use((req, res, next) => {
 });
 
 /* --- 登录（在鉴权中间件之前，必须是开放的） --- */
-app.use(express.json({ limit: '32mb' }));
+const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
+app.use(express.json({ limit: MAX_MESSAGE_BYTES }));
+app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: '消息总大小超限，请减少图片或缩短文字后重试。' });
+  }
+  next(err);
+});
 
 app.post('/api/login', (req, res) => {
   const ip = clientIp(req);
@@ -143,6 +150,7 @@ app.get('/api/bootstrap', async (req, res) => {
     permissionModes: PERMISSION_MODES,
     platform: process.platform,
     remoteCap: REMOTE_CAP,
+    maxMessageBytes: MAX_MESSAGE_BYTES,
     cookieAuth: checkSession(parseCookies(req)[COOKIE_NAME]),
   });
 });

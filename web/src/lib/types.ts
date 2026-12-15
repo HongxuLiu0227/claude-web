@@ -9,6 +9,7 @@ export interface BootInfo {
   permissionModes: string[];
   platform: string;
   remoteCap?: boolean;
+  maxMessageBytes?: number;
   cookieAuth?: boolean;
 }
 

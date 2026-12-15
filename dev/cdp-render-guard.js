@@ -1,5 +1,5 @@
 /* 构建后运行：node dev/cdp-render-guard.js
- * 用隔离的静态页面 + 无头 Chrome 验证空 diff 回退及消息渲染错误隔离。
+ * 用隔离的静态页面 + 无头 Chrome 验证渲染容错、图片发送与移动端布局。
  * 不启动 Claude / 隧道，不读取真实会话；Chrome 可用 CHROME_PATH 指定。 */
 'use strict';
 const assert = require('node:assert/strict');
@@ -27,9 +27,17 @@ async function waitFor(fn, label) {
   throw new Error('等待超时：' + label);
 }
 
+const sent = [];
 const server = http.createServer((req, res) => {
   if (req.url.startsWith('/api/')) {
     res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/chat' && req.method === 'POST') {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => { sent.push(JSON.parse(body)); res.end('{"ok":true}'); });
+      return;
+    }
     res.end(JSON.stringify(req.url.startsWith('/api/bootstrap')
       ? { cwd: ROOT, claudeVersion: 'render-test', permissionModes: ['plan'] }
       : { sessions: [] }));
@@ -42,9 +50,11 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 const wss = new WebSocketServer({ noServer: true });
+let chatSocket;
 let closedConnections = 0;
 server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (client) => {
+    if (req.url.startsWith('/api/events?')) chatSocket = client;
     client.on('close', () => { closedConnections++; });
   });
 });
@@ -182,6 +192,74 @@ server.on('upgrade', (req, socket, head) => {
   assert.equal(uncaught.length, 0);
   console.log('✅ 输入框图片预览/移除、纯图可发送状态、气泡图片与大图弹层均正常');
 
+  // 手动放行这一次 FileReader，确保回车发生在读取中，不依赖机器速度或图片大小。
+  await evaluate(`window.__cw.useStore.setState({ drafts: { 'render-test': '带图发送' } }); true`);
+  await waitFor(() => evaluate(`document.querySelector('button[title="发送"]')?.disabled === false`), '有文字可发送');
+  await evaluate(`(() => {
+    const read = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (file) {
+      FileReader.prototype.readAsDataURL = read;
+      window.resumeRead = () => read.call(this, file);
+    };
+    const files = new DataTransfer();
+    const bytes = Uint8Array.from(atob(${JSON.stringify(png1x1)}), c => c.charCodeAt(0));
+    files.items.add(new File([bytes], 'delayed.png', { type: 'image/png' }));
+    const input = document.querySelector('input[type=file]');
+    input.files = files.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitFor(() => evaluate('typeof window.resumeRead === "function"'), '图片开始读取');
+  assert(await evaluate(`[...document.querySelectorAll('main button')].some(
+    b => b.disabled && (b.title === '发送' || b.textContent.trim() === '发送'))`), '读取图片期间应禁用发送按钮');
+  const pressEnter = () => evaluate(`document.querySelector('textarea').dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+  await pressEnter();
+  assert(await evaluate(`document.querySelector('textarea').value === '带图发送' && window.__cw.useStore.getState().status === 'idle'`),
+    '回车不得提前发送文字或清空草稿');
+  assert.equal(sent.length, 0);
+  await evaluate('window.resumeRead(); delete window.resumeRead');
+  await waitFor(() => evaluate(`!!document.querySelector('button[title="移除图片"]') &&
+    document.querySelector('button[title="发送"]')?.disabled === false`), '读取完成后恢复发送');
+  await pressEnter();
+  await waitFor(() => sent.length > 0, '收到图文请求');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, '带图发送');
+  assert.deepEqual(sent[0].images, [{ mediaType: 'image/png', data: png1x1 }]);
+  assert(await evaluate(`!document.querySelector('button[title="移除图片"]') && !document.querySelector('textarea').value`));
+  await evaluate("window.__cw.useStore.setState({ status: 'idle' }); true");
+  console.log('✅ 读图期间按钮和回车均不可发送，读完后图文仅提交一次，下一条草稿为空');
+
+  // 6 张各 4 MiB 的 GIF，编码后加 JSON 外壳会超过 32 MiB，不应先清空草稿再报错。
+  const tooLarge = await evaluate(`(async () => {
+    const { useStore, send } = window.__cw;
+    const data = 'A'.repeat(4 * Math.ceil(4 * 1024 * 1024 / 3));
+    const images = Array.from({ length: 6 }, (_, i) => ({ id: String(i), mediaType: 'image/gif', data }));
+    const before = useStore.getState().messages;
+    useStore.setState({ drafts: { 'render-test': '多图测试' }, draftImages: { 'render-test': images } });
+    await send('多图测试');
+    const s = useStore.getState();
+    const result = s.drafts['render-test'] === '多图测试' && s.draftImages['render-test'].length === 6
+      && s.messages === before && s.status === 'idle' && s.hint.isErr && /图片/.test(s.hint.text);
+    useStore.setState({ drafts: {}, draftImages: {} });
+    return result;
+  })()`);
+  assert(tooLarge && sent.length === 1, '多图超限时保留原文和图片且不发请求');
+  console.log('✅ 图片编码与 JSON 合计超过 32 MiB 时不投递，草稿和附件保留');
+
+  const usage = { main: { contextWindow: 1000000 }, helper: { contextWindow: 200000 } };
+  for (const modelUsage of [usage, { helper: usage.helper, main: usage.main }]) {
+    await evaluate("window.__cw.useStore.setState({ modelId: 'main', contextTokens: 160000, contextWindow: 0, status: 'running' }); true");
+    chatSocket.send(JSON.stringify({ k: 'ev', d: { type: 'result', modelUsage } }));
+    await waitFor(() => evaluate("window.__cw.useStore.getState().status === 'idle'"), '收到模型用量');
+    assert.equal(await evaluate('window.__cw.useStore.getState().contextWindow'), 1000000);
+    await waitFor(() => evaluate("document.querySelector('header').innerText.includes('160k · 16%')"), '主模型窗口 1M');
+  }
+  await evaluate("window.__cw.useStore.setState({ modelId: 'unknown', status: 'running' }); true");
+  chatSocket.send(JSON.stringify({ k: 'ev', d: { type: 'result', modelUsage: usage } }));
+  await waitFor(() => evaluate("window.__cw.useStore.getState().status === 'idle'"), '主模型未匹配');
+  assert.equal(await evaluate('window.__cw.useStore.getState().contextWindow'), 0);
+  console.log('✅ 模型顺序不影响窗口，主模型无法匹配时取消旧窗口值');
+
   // 顶栏上下文水位胶囊（200k / [1m] 自适应 + 高水位红色告警）与侧边栏内联重命名/两步删除交互。
   await evaluate(`window.__cw.useStore.setState({
     modelId: 'claude-sonnet-4-5', contextTokens: 50000, contextWindow: 0,
@@ -203,6 +281,42 @@ server.on('upgrade', (req, socket, head) => {
   await waitFor(() => evaluate("!!document.querySelector('aside button[title=\"再次点击确认删除\"]')"), '首次点击进入两步删除确认态');
   assert.equal(uncaught.length, 0);
   console.log('✅ 顶栏上下文水位（200k/[1m]/高水位预警）与侧边栏重命名/两步删除交互均正常');
+
+  // 模拟已登录、已有进程和上下文用量的手机视图，检查按钮实际命中区域，排除被隐藏的桌面版副本。
+  await evaluate(`window.__cw.useStore.setState(s => ({
+    boot: { ...s.boot, cookieAuth: true }, cwd: '/tmp/work', procAlive: true,
+    contextTokens: 46000, cost: 0.123, mode: 'plan', sidebarOpen: false
+  })); true`);
+  for (const width of [375, 430, 390]) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true });
+    await waitFor(() => evaluate('document.documentElement.clientWidth === ' + width), '手机视口 ' + width);
+    const header = await evaluate(`(() => {
+      const h = document.querySelector('header');
+      const cwd = h.querySelector('[title="/tmp/work"]')?.getBoundingClientRect();
+      return { width: h.clientWidth, scroll: h.scrollWidth, cwd: cwd?.width || 0 };
+    })()`);
+    assert(header.width <= width && header.scroll <= header.width, '顶栏溢出 ' + JSON.stringify(header));
+    assert(header.cwd > 20, '工作目录不可见 ' + JSON.stringify(header));
+  }
+  const hitPoint = (label) => evaluate(`(() => {
+    for (const el of document.querySelectorAll('button, [role=menuitem]')) {
+      const label = ${JSON.stringify(label)};
+      if (![el.title, el.innerText.trim()].some(s => s.startsWith(label))) continue;
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      if (!el.disabled && r.width && r.height && r.left >= 0 && r.right <= 390 &&
+          el.contains(document.elementFromPoint(x, y))) return { x, y };
+    }
+  })()`);
+  const more = await hitPoint('更多操作');
+  assert(more, '更多操作按钮不可点击');
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await cdp('Input.dispatchMouseEvent', { type, ...more, button: 'left', clickCount: 1 });
+  }
+  await waitFor(() => hitPoint('设置'), '手机菜单设置入口可点击');
+  await waitFor(() => hitPoint('退出登录'), '手机菜单退出登录入口可点击');
+  assert.equal(uncaught.length, 0);
+  console.log('✅ 375/390/430px 顶栏无溢出、目录可见，390px 菜单内设置和退出登录均可点击');
   await cdp('Browser.close').catch(() => {});
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
   if (ws) ws.terminate();

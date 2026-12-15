@@ -1,5 +1,6 @@
 /* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
-import { LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { Ellipsis, LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { DropdownMenu } from 'radix-ui';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
 import { closeChatSSE, closeProcess } from '@/lib/stream';
@@ -63,6 +64,7 @@ export function TopBar() {
 
   const busy = status === 'running' || status === 'starting';
   const ctxLimit = resolveContextWindow(modelId, specifiedModel, contextTokens, contextWindow);
+  const estimate = contextWindow === ctxLimit ? '' : '约 ';
   const ctxPct = contextTokens > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / ctxLimit) * 100))) : 0;
 
   const metaBits = [
@@ -70,12 +72,26 @@ export function TopBar() {
     modelId ? `模型 ${modelId}` : '',
     specifiedModel ? `指定 ${specifiedModel}` : '',
   ].filter(Boolean).join(' · ');
+  const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || '未选择工作目录';
+  const actions = [
+    ...(procAlive ? [{
+      label: '释放后台进程', title: '释放后台 claude 进程（保留对话记录，下次发消息自动恢复）',
+      icon: Power, run: () => void closeProcess(), color: 'hover:text-amber',
+    }] : []),
+    { label: theme === 'dark' ? '切换亮色主题' : '切换暗色主题',
+      icon: theme === 'dark' ? Sun : Moon, run: toggleTheme },
+    { label: '设置', title: '设置（模型 / 额外参数 / 默认权限）',
+      icon: SettingsIcon, run: () => setState({ settingsOpen: true }) },
+    ...(cookieAuth ? [{
+      label: '退出登录', icon: LogOut, run: () => void logout(), color: 'hover:text-destructive',
+    }] : []),
+  ];
 
   return (
-    <header className="shrink-0 h-14 flex items-center gap-3 px-4 border-b border-border bg-card/60 backdrop-blur">
+    <header className="shrink-0 h-14 flex items-center gap-1 px-2 lg:gap-3 lg:px-4 border-b border-border bg-card/60 backdrop-blur">
       <button
         type="button"
-        className="md:hidden text-muted-foreground hover:text-foreground"
+        className="md:hidden size-10 inline-flex items-center justify-center text-muted-foreground hover:text-foreground"
         onClick={() => setState({ sidebarOpen: true })}
         title="会话列表"
       >
@@ -83,11 +99,19 @@ export function TopBar() {
       </button>
 
       <div className="flex-1 min-w-0">
-        <div className="font-mono text-xs truncate" title={cwd}>{cwd || '未选择工作目录'}</div>
-        <div className="text-xs text-muted-foreground truncate">{metaBits}</div>
+        <div className="font-mono text-xs truncate" title={cwd}>
+          <span className="lg:hidden">{folder}</span>
+          <span className="hidden lg:inline">{cwd || '未选择工作目录'}</span>
+        </div>
+        <div className="text-xs text-muted-foreground truncate">
+          <span className="hidden lg:inline">{metaBits}</span>
+          <span className={cn('lg:hidden', ctxPct >= 85 && 'text-destructive')}>
+            {contextTokens ? `上下文 ${estimate}${ctxPct}%` : modelId || specifiedModel}
+          </span>
+        </div>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1 lg:gap-2 shrink-0">
         <span className={cn(
           'text-xs px-2 py-1 rounded-full border',
           status === 'idle' && 'text-green border-green/30',
@@ -96,14 +120,14 @@ export function TopBar() {
         )}>
           {STATUS_TEXT[status] || '空闲'}
         </span>
-        <span className="text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
+        <span className="hidden lg:inline text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
           ${(cost || 0).toFixed(4)}
         </span>
         {contextTokens > 0 && (
           <span
-            title={`当前上下文约 ${contextTokens.toLocaleString()} / ${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 ? ' · 接近上限，建议发 /compact 压缩' : ''}`}
+            title={`当前上下文 ${contextTokens.toLocaleString()} / ${estimate}${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 && !estimate ? ' · 接近上限，建议发 /compact 压缩' : ''}`}
             className={cn(
-              'text-xs px-2 py-1 rounded-full border font-mono transition-colors',
+              'hidden lg:inline text-xs px-2 py-1 rounded-full border font-mono transition-colors',
               ctxPct >= 85
                 ? 'border-destructive/45 text-destructive bg-destructive/10'
                 : ctxPct >= 65
@@ -111,7 +135,7 @@ export function TopBar() {
                   : 'border-border text-muted-foreground',
             )}
           >
-            {formatCompactTokens(contextTokens)} · {ctxPct}%
+            {estimate}{formatCompactTokens(contextTokens)} · {ctxPct}%
           </span>
         )}
 
@@ -136,45 +160,42 @@ export function TopBar() {
           </SelectContent>
         </Select>
 
-        {procAlive && (
+        {actions.map(({ label, title, icon: Icon, run, color }) => (
           <button
+            key={label}
             type="button"
-            className="text-muted-foreground hover:text-amber transition-colors"
-            onClick={() => void closeProcess()}
-            title="释放后台 claude 进程（保留对话记录，下次发消息自动恢复）"
+            className={cn('hidden lg:block text-muted-foreground transition-colors', color || 'hover:text-foreground')}
+            onClick={run}
+            title={title || label}
           >
-            <Power size={16} />
+            <Icon size={16} />
           </button>
-        )}
-
-        <button
-          type="button"
-          className="text-muted-foreground hover:text-foreground transition-colors"
-          onClick={toggleTheme}
-          title={theme === 'dark' ? '切换亮色主题' : '切换暗色主题'}
-        >
-          {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-        </button>
-
-        <button
-          type="button"
-          className="text-muted-foreground hover:text-foreground transition-colors"
-          onClick={() => setState({ settingsOpen: true })}
-          title="设置（模型 / 额外参数 / 默认权限）"
-        >
-          <SettingsIcon size={16} />
-        </button>
-
-        {cookieAuth && (
-          <button
-            type="button"
-            className="text-muted-foreground hover:text-destructive transition-colors"
-            onClick={() => void logout()}
-            title="退出登录"
+        ))}
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger
+            className="lg:hidden size-10 inline-flex items-center justify-center rounded-lg hover:bg-accent"
+            title="更多操作" aria-label="更多操作"
           >
-            <LogOut size={16} />
-          </button>
-        )}
+            <Ellipsis size={19} />
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content align="end" sideOffset={6} collisionPadding={8}
+              className="z-50 w-64 max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg">
+              <DropdownMenu.Label className="px-3 py-2 text-xs leading-5 text-muted-foreground break-all">
+                <div>{cwd}</div>
+                <div>{metaBits}</div>
+                <div>${(cost || 0).toFixed(4)}{contextTokens > 0 && ` · 上下文 ${formatCompactTokens(contextTokens)} / ${estimate}${formatCompactTokens(ctxLimit)}`}</div>
+              </DropdownMenu.Label>
+              <DropdownMenu.Separator className="my-1 h-px bg-border" />
+              {actions.map(({ label, icon: Icon, run }) => (
+                <DropdownMenu.Item key={label} onSelect={run}
+                  className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-sm outline-none data-highlighted:bg-accent">
+                  <Icon size={16} /> {label}
+                </DropdownMenu.Item>
+              ))}
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
       </div>
     </header>
   );
