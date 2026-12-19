@@ -19,6 +19,9 @@ async function openBrowser(tmp) {
   const dir = path.join(tmp, 'chrome');
   const chrome = spawn(bin, [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    // 某些系统会在临时配置里自动打开扩展页，使测试页进入后台并暂停动画帧。
+    '--disable-extensions', '--disable-sync', '--disable-background-networking',
+    '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
     '--remote-debugging-port=0', '--user-data-dir=' + dir, 'about:blank',
   ], { stdio: 'ignore', windowsHide: true });
   let error;
@@ -28,7 +31,16 @@ async function openBrowser(tmp) {
   const waiting = new Map();
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     const key = ++id;
-    waiting.set(key, m => m.error ? reject(new Error(method + ': ' + m.error.message)) : resolve(m.result));
+    const timer = setTimeout(() => {
+      waiting.delete(key);
+      reject(new Error('等待浏览器命令超时 ' + method));
+    }, 30000);
+    timer.unref();
+    waiting.set(key, m => {
+      clearTimeout(timer);
+      if (m.error) reject(new Error(method + ': ' + m.error.message));
+      else resolve(m.result);
+    });
     ws.send(JSON.stringify({ id: key, method, params }));
   });
   async function close() {
@@ -53,7 +65,7 @@ async function openBrowser(tmp) {
       try {
         const port = fs.readFileSync(path.join(dir, 'DevToolsActivePort'), 'utf8').split('\n')[0].trim();
         const response = await fetch('http://127.0.0.1:' + port + '/json/list');
-        const page = (await response.json()).find(t => t.type === 'page');
+        const page = (await response.json()).find(t => t.type === 'page' && t.url === 'about:blank');
         if (page?.webSocketDebuggerUrl) {
           ws = new WebSocket(page.webSocketDebuggerUrl);
           break;
@@ -67,6 +79,11 @@ async function openBrowser(tmp) {
       const m = JSON.parse(e.data);
       if (waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
     };
+    ws.onclose = () => {
+      for (const done of waiting.values()) done({ error: { message: '测试浏览器已关闭' } });
+      waiting.clear();
+    };
+    await send('Page.bringToFront');
     return { ws, send, close };
   } catch (err) {
     await close();
