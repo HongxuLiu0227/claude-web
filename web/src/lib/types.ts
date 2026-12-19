@@ -1,6 +1,17 @@
 /* 与后端 API 契约对应的类型定义 */
 
+export type Provider = 'claude' | 'codex' | 'antigravity';
+
+export interface ProviderInfo {
+  id: Provider;
+  name: string;
+  bin: string;
+  version: string | null;
+  permissionModes: string[];
+}
+
 export interface BootInfo {
+  providers?: ProviderInfo[];
   claude: string;
   claudeVersion: string | null;
   claudeHome: string;
@@ -16,6 +27,7 @@ export interface BootInfo {
 }
 
 export interface SessionMeta {
+  provider?: Provider;
   id: string;
   recordKey?: string;
   conflict?: string;
@@ -33,6 +45,7 @@ export interface SessionMeta {
 }
 
 export interface MessageHit {
+  provider?: Provider;
   id: string;
   recordKey: string;
   cwd: string;

@@ -18,10 +18,7 @@ const path = require('path');
 const folderChecks = require('./folder-browser-checks');
 
 const ROOT = path.join(__dirname, '..');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PORT_CDP = 9343;
-const PORT_SRV = 7795;
-const PORT_REMOTE = 7797;
+const { openBrowser, serverUrl } = require('./cdp-fixture');
 const TOKEN = 'cdp-perm-token';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-cdp-perm-'));
 const MOCK_LOG = path.join(TMP, 'mock.jsonl');
@@ -30,58 +27,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   /* ---- mock 服务端 ---- */
   fs.mkdirSync(path.join(TMP, 'claude-home', 'projects'), { recursive: true });
-  const mockServer = (port, ...args) => spawn(process.execPath, [
+  const mockServer = (...args) => spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
-    '--host', '127.0.0.1', '--port', String(port), '--open', 'false', '--token', TOKEN, ...args,
+    '--host', '127.0.0.1', '--port', '0', '--open', 'false', '--token', TOKEN, ...args,
   ], {
     env: {
       ...process.env,
       CLAUDE_EXE: path.join(ROOT, 'dev', 'mock-claude.js'),
+      CODEX_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
+      AGY_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
       HOME: TMP, USERPROFILE: TMP,
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const srv = mockServer(PORT_SRV);
+  const srv = mockServer();
   // 不建公网隧道。不同端口使 Chrome 的本地权限偏好与远程默认值相互隔离。
   const roots = folderChecks.createRoots(TMP);
-  const remote = mockServer(PORT_REMOTE, '--secure-remote', ...roots.flatMap(p => ['--browse-root', p]));
+  const remote = mockServer('--secure-remote', ...roots.flatMap(p => ['--browse-root', p]));
   for (const server of [srv, remote]) {
     server.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
   }
-  await sleep(1200);
-
-  const chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-first-run',
-    `--remote-debugging-port=${PORT_CDP}`, `--user-data-dir=${path.join(TMP, 'chrome')}`, 'about:blank',
-  ], { stdio: 'ignore' });
-
+  let browser;
   try {
-    let targets = null;
-    for (let i = 0; i < 40; i++) {
-      try {
-        const r = await fetch(`http://127.0.0.1:${PORT_CDP}/json/list`);
-        targets = await r.json();
-        if (targets.length) break;
-      } catch { /* not up */ }
-      await sleep(250);
-    }
-    const page = targets.find((t) => t.type === 'page') || targets[0];
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-
-    let id = 0;
-    const waiting = new Map();
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
-    };
-    const send = (method, params = {}) => new Promise((res, rej) => {
-      const i = ++id;
-      waiting.set(i, (m) => (m.error ? rej(new Error(method + ': ' + JSON.stringify(m.error))) : res(m.result)));
-      ws.send(JSON.stringify({ id: i, method, params }));
-    });
+    const [base, remoteBase] = await Promise.all([serverUrl(srv), serverUrl(remote)]);
+    browser = await openBrowser(TMP);
+    const { ws, send } = browser;
     await send('Page.enable');
     await send('Runtime.enable');
     await send('Network.enable');
@@ -146,7 +118,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       return false;
     };
 
-    await send('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
+    await send('Page.navigate', { url: `${base}/?token=${TOKEN}` });
     await waitForJs('!!window.__cw?.useStore.getState().boot', '应用启动');
 
     /* 新建对话 */
@@ -254,11 +226,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${defaultApplied ? '✅' : '❌'} 新对话首条恰好执行一次，实际 argv 含 --permission-mode plan`, defaultArgv.join(' '));
     assert.equal(remote.exitCode, null, '远程模式测试服务启动失败');
     await require('./approval-browser-checks')({
-      url: `http://127.0.0.1:${PORT_REMOTE}/?token=${TOKEN}`,
+      url: `${remoteBase}/?token=${TOKEN}`,
       project: path.join(TMP, 'claude-home', 'projects', 'approval'),
       send, evaluate, click, typeIn, waitFor: waitForJs, decisions,
     });
     await folderChecks.checkRemote({ roots, send, evaluate, click, typeIn, waitFor: waitForJs, frames });
+    await require('./provider-browser-checks')({ send, evaluate, click, typeIn, waitFor: waitForJs });
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
 
     const pass = notReverted && msg2 && isNewProc && hasPlan
@@ -266,10 +239,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(pass ? '\n全部通过' : '\n存在失败');
     process.exitCode = pass ? 0 : 1;
   } finally {
-    try { chrome.kill(); } catch { /* ignore */ }
+    await browser?.close();
     srv.kill();
     remote.kill();
     await sleep(300);
-    fs.rmSync(TMP, { recursive: true, force: true });
+    fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
   }
 })().catch((e) => { console.error('失败:', e.message); process.exit(1); });

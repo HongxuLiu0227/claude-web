@@ -1,0 +1,127 @@
+'use strict';
+/* 测试用 Codex / Antigravity stdio 对端。不发起网络请求，不执行工具。 */
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { createInterface } = require('node:readline');
+const args = process.argv.slice(2);
+if (process.env.CLAUDE_WEB_TOKEN || process.env.CLAUDE_WEB_PASSWORD) throw new Error('web credentials in CLI environment');
+if (args[0] === '--version') {
+  console.log('mock-cli 1.0');
+  process.exit(0);
+}
+const acp = args[0] === 'acp';
+if (!acp && args[0] !== 'app-server') throw new Error('unexpected subcommand');
+const provider = acp ? 'antigravity' : 'codex';
+function log(data) {
+  if (process.env.AGENT_LOG) fs.appendFileSync(process.env.AGENT_LOG,
+    JSON.stringify({ pid: process.pid, provider, ...data }) + '\n');
+}
+log({ args, cwd: process.cwd() });
+const send = frame => console.log(JSON.stringify(acp ? { jsonrpc: '2.0', ...frame } : frame));
+const respond = (id, result) => send({ id, result });
+let sid = process.env.MOCK_NATIVE_ID || randomUUID();
+let promptId, turnId, text;
+const update = update => send({ method: 'session/update', params: { sessionId: sid, update } });
+const notify = (method, params) => send({ method, params: { threadId: sid, turnId, ...params } });
+const command = { command: 'echo 测试', cwd: process.cwd() };
+const item = { type: 'commandExecution', id: 'tool', ...command };
+
+function finish(answer, cancelled = false) {
+  if (acp) {
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool', status: 'completed', rawOutput: '测试输出' });
+    for (const chunk of ['收到：', answer]) {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } });
+    }
+    update({ sessionUpdate: 'usage_update', used: 64, size: 8192 });
+    respond(promptId, { stopReason: cancelled ? 'cancelled' : 'end_turn' });
+  } else {
+    notify('item/completed', { item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: '测试输出' } });
+    notify('item/agentMessage/delta', { itemId: 'msg', delta: '收到：' });
+    notify('item/completed', { item: { id: 'msg', type: 'agentMessage', text: '收到：' + answer } });
+    notify('thread/tokenUsage/updated', { tokenUsage: { last: { totalTokens: 64 }, modelContextWindow: 8192 } });
+    notify('turn/completed', { turn: { id: turnId, status: cancelled ? 'interrupted' : 'completed' } });
+  }
+}
+
+function prompt(id, input) {
+  promptId = id;
+  if (!acp && turnId) notify('item/agentMessage/delta', { itemId: 'old', delta: '上一轮的迟到消息' });
+  turnId = randomUUID();
+  text = input.find(b => b.type === 'text')?.text || '图片';
+  if (text === '模拟失败') return send({ id, error: { code: -32000, message: '模拟 CLI 失败' } });
+  if (acp) {
+    update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '测试摘要' } });
+    update({ sessionUpdate: 'tool_call', toolCallId: 'tool', title: '执行', rawInput: command });
+  } else {
+    respond(id, { turn: { id: turnId, status: 'inProgress' } });
+    notify('turn/started', { turn: { id: turnId } });
+    notify('item/completed', { item: { id: 'thought', type: 'reasoning', summary: ['测试摘要'] } });
+    notify('item/started', { item });
+  }
+  if (text === '等待审批' || text === '等待停止') {
+    send(acp ? {
+      id: 'permission', method: 'session/request_permission',
+      params: { sessionId: sid, toolCall: { toolCallId: 'tool', title: '执行', rawInput: command },
+        options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'yes', kind: 'allow_once' },
+          { optionId: 'no', kind: 'reject_once' }] },
+    } : {
+      id: 0, method: 'item/commandExecution/requestApproval',
+      params: { threadId: sid, turnId, itemId: 'tool', ...command },
+    });
+    return;
+  }
+  finish(text);
+}
+
+createInterface({ input: process.stdin }).on('line', line => {
+  const frame = JSON.parse(line);
+  log(frame);
+  const { id, method, params: p, result } = frame;
+  if (!method) {
+    if (text === '等待审批') finish(result.decision || result.outcome.optionId);
+    return;
+  }
+  if (acp && frame.jsonrpc !== '2.0') throw new Error('expected ACP v1');
+  switch (method) {
+    case 'initialize': return respond(id, acp ? {
+      protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {} } },
+    } : { userAgent: 'codex' });
+    case 'initialized': return;
+    case 'thread/list': return respond(id, { data: [
+      { id: 'terminal', cwd: process.cwd(), updatedAt: 1700000000, preview: '终端测试' },
+      { id: 'foreign', cwd: '/other', updatedAt: 1700000000, preview: '其他项目' },
+    ] });
+    case 'thread/read': return respond(id, { thread: { id: p.threadId, cwd: process.cwd(), turns: [{ items: [
+      { type: 'userMessage', content: [{ type: 'text', text: '来自终端' }, { type: 'localImage', path: '/private/file' }] },
+      { type: 'agentMessage', text: '终端回复' },
+    ] }] } });
+    case 'session/list': return respond(id, { sessions: [
+      { sessionId: 'terminal', cwd: process.cwd(), title: '终端测试', updatedAt: '2026-01-01T13:02:00Z' },
+      { sessionId: 'foreign', cwd: '/other', title: '其他项目' },
+    ] });
+    case 'session/load':
+      sid = p.sessionId;
+      update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '来自终端' } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '终端' } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '回复' } });
+      return respond(id, { sessionId: sid });
+    case 'thread/start':
+    case 'thread/resume':
+      sid = p.threadId || sid;
+      return respond(id, { thread: { id: sid }, model: p.model || 'mock-codex' });
+    case 'session/new':
+    case 'session/resume':
+      sid = p.sessionId || sid;
+      return respond(id, { sessionId: sid, models: { currentModelId: 'mock-agy' }, modes: { currentModeId: 'default' } });
+    case 'session/set_mode':
+    case 'session/set_model': return respond(id, {});
+    case 'session/prompt': return prompt(id, p.prompt);
+    case 'turn/start': return prompt(id, p.input);
+    case 'turn/interrupt':
+      if (p.turnId !== turnId) throw new Error('wrong turn');
+      respond(id, {});
+      return finish('停止', true);
+    case 'session/cancel': return finish('停止', true);
+    default: throw new Error('unexpected method ' + method);
+  }
+});

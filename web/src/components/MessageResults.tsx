@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle, RefreshCw } from 'lucide-react';
 import { api } from '@/lib/api';
 import { openSession } from '@/lib/sessions';
+import { providerLabel } from '@/lib/providers';
 import type { MessageHit } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -86,7 +87,7 @@ export function MessageResults({ query, favoritesOnly }: { query: string; favori
   if (!query || query.length > 120) {
     return (
       <p className="px-3 py-7 text-center text-xs leading-6 text-muted-foreground" role="status">
-        {!query ? <>输入关键词，搜索{favoritesOnly ? '收藏会话中的' : ''}历史消息<br />包括你的提问和 Claude 的回复</> : '请将关键词缩短到 120 个字符以内'}
+        {!query ? <>输入关键词，搜索{favoritesOnly ? '收藏会话中的' : ''}历史消息<br />包括你的提问和助手的回复</> : '请将关键词缩短到 120 个字符以内'}
       </p>
     );
   }
@@ -115,7 +116,7 @@ export function MessageResults({ query, favoritesOnly }: { query: string; favori
               className={cn('search-hit block w-full rounded-lg px-3 py-2.5 mb-1 text-left hover:bg-accent/60',
                 active && 'bg-accent')}>
               <span className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span className="shrink-0 font-medium text-primary">{hit.role === 'user' ? '你' : 'Claude'}</span>
+                <span className="shrink-0 font-medium text-primary">{hit.role === 'user' ? '你' : providerLabel[hit.provider ?? 'claude']}</span>
                 <span className="truncate" title={hit.cwd}>{hit.title}</span>
                 {active && opening && <LoaderCircle size={13} className="shrink-0 animate-spin" aria-label="打开中" />}
               </span>

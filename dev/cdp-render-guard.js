@@ -7,17 +7,16 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { openBrowser } = require('./cdp-fixture');
 const { once } = require('node:events');
-const { WebSocket, WebSocketServer } = require('ws');
+const { WebSocketServer } = require('ws');
 
 const ROOT = path.join(__dirname, '..');
 const DIST = path.join(ROOT, 'web', 'dist');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-render-guard-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
-let chrome, ws;
+let browser;
 
 async function waitFor(fn, label) {
   for (let i = 0; i < 100; i++) {
@@ -71,34 +70,12 @@ server.on('upgrade', (req, socket, head) => {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const port = server.address().port;
-  chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--remote-debugging-port=0', `--user-data-dir=${TMP}`, 'about:blank',
-  ], { stdio: 'ignore' });
-  chrome.on('error', (err) => { console.error(err.message); });
-  const portFile = path.join(TMP, 'DevToolsActivePort');
-  await waitFor(() => fs.existsSync(portFile), '浏览器启动');
-  const cdpPort = fs.readFileSync(portFile, 'utf8').split('\n')[0];
-  let page;
-  await waitFor(async () => {
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-    page = targets.find((t) => t.type === 'page');
-    return page?.webSocketDebuggerUrl;
-  }, 'Chrome 创建页面');
-  ws = new WebSocket(page.webSocketDebuggerUrl);
-  await once(ws, 'open');
-  let id = 0;
-  const waiting = new Map();
+  browser = await openBrowser(TMP);
+  const { ws, send: cdp } = browser;
   const uncaught = [];
-  ws.on('message', (data) => {
-    const m = JSON.parse(String(data));
-    if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
+  ws.addEventListener('message', e => {
+    const m = JSON.parse(e.data);
     if (m.method === 'Runtime.exceptionThrown') uncaught.push(m.params.exceptionDetails);
-  });
-  const cdp = (method, params = {}) => new Promise((resolve, reject) => {
-    const key = ++id;
-    waiting.set(key, (m) => m.error ? reject(new Error(m.error.message)) : resolve(m.result));
-    ws.send(JSON.stringify({ id: key, method, params }));
   });
   const evaluate = async (expression) => {
     const r = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -358,18 +335,11 @@ server.on('upgrade', (req, socket, head) => {
   await waitFor(() => hitPoint('退出登录'), '手机菜单退出登录入口可点击');
   assert.equal(uncaught.length, 0);
   console.log('✅ 375/390/430px 顶栏无溢出、目录可见，390px 菜单内设置和退出登录均可点击');
-  await cdp('Browser.close').catch(() => {});
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
-  if (ws) ws.terminate();
-  if (chrome && chrome.exitCode === null) {
-    const stopped = once(chrome, 'exit').catch(() => {});
-    chrome.kill();
-    await Promise.race([stopped, sleep(2000)]);
-    if (chrome.exitCode === null) chrome.kill('SIGKILL');
-  }
+  await browser?.close();
   for (const client of wss.clients) client.terminate();
   wss.close();
   server.closeAllConnections();
   await new Promise((r) => server.close(r));
-  fs.rmSync(TMP, { recursive: true, force: true });
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
 });

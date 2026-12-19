@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { getState, LS, setState, settingsKey, useStore, type Settings } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
+import { permissionLabel, providerLabel } from '@/lib/providers';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from '@/components/ui/dialog';
@@ -12,16 +13,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 
-const PERM_LABEL: Record<string, string> = {
-  bypassPermissions: '全自动（读写执行都不问）',
-  manual: '人工审批（需确认的操作逐次询问）',
-  acceptEdits: '自动改文件（需确认的命令被拒）',
-  default: '默认（受限，大部分工具被拒）',
-  plan: '只读规划（只出方案不动手）',
-};
-
-/* 常量放组件外：zustand selector 必须返回稳定引用 */
-const DEFAULT_PERMS = Object.keys(PERM_LABEL);
+const DEFAULT_PERMS = ['bypassPermissions', 'manual', 'acceptEdits', 'default', 'plan'];
 
 function SettingsForm({
   settings,
@@ -31,6 +23,7 @@ function SettingsForm({
   permModes: string[];
 }) {
   const [model, setModel] = useState(settings.model);
+  const provider = useStore(s => s.provider);
   const [extra, setExtra] = useState(settings.extra);
   const [defPerm, setDefPerm] = useState(settings.defPerm || 'bypassPermissions');
   const restricted = useStore(s => !!s.boot?.remoteCap) && !permModes.includes('bypassPermissions');
@@ -41,7 +34,7 @@ function SettingsForm({
   const save = () => {
     const next = { model: model.trim(), extra: extra.trim(), defPerm };
     const st = getState();
-    LS.set(settingsKey(st.boot), next);
+    LS.set(settingsKey(st.boot, provider), next);
     // 还没有会话时，默认权限立即生效
     setState({ settings: next, mode: st.chatId ? st.mode : defPerm });
     setState({ settingsOpen: false });
@@ -53,15 +46,17 @@ function SettingsForm({
     <>
       <div className="space-y-4">
         <div>
-          <label className="text-xs text-muted-foreground mb-1 block">模型（可选，如 opus / sonnet）</label>
-          <Input value={model} onChange={(e) => setModel(e.target.value)} placeholder="留空 = CLI 默认模型" className="bg-secondary border-border text-xs" />
+          <label htmlFor="model" className="text-xs text-muted-foreground mb-1 block">
+            模型{provider === 'claude' ? '（可选，如 opus / sonnet）' : '（可选，填写 CLI 支持的模型 ID）'}
+          </label>
+          <Input id="model" value={model} onChange={(e) => setModel(e.target.value)} placeholder="留空 = CLI 默认模型" className="bg-secondary border-border text-xs" />
         </div>
-        <div>
+        {provider === 'claude' && <div>
           <label htmlFor="extra-args" className="text-xs text-muted-foreground mb-1 block">额外参数</label>
           <Input id="extra-args" aria-describedby={extraNote ? 'extra-note' : undefined}
             value={extra} onChange={(e) => setExtra(e.target.value)} placeholder="例如 --debug" className="bg-secondary border-border text-xs font-mono" />
           {extraNote && <p id="extra-note" className="mt-1.5 text-xs text-muted-foreground">{extraNote}</p>}
-        </div>
+        </div>}
         <div>
           <label className="text-xs text-muted-foreground mb-1 block">默认权限模式（新对话生效）</label>
           <Select value={defPerm} onValueChange={setDefPerm}>
@@ -70,7 +65,7 @@ function SettingsForm({
             </SelectTrigger>
             <SelectContent>
               {permModes.map((m) => (
-                <SelectItem key={m} value={m} className="text-xs">{PERM_LABEL[m] || m}</SelectItem>
+                <SelectItem key={m} value={m} className="text-xs">{permissionLabel(provider, m, true)}</SelectItem>
               ))}
             </SelectContent>
           </Select>
@@ -89,15 +84,17 @@ export function SettingsDialog() {
   const open = useStore((s) => s.settingsOpen);
   const settings = useStore((s) => s.settings);
   const boot = useStore((s) => s.boot);
+  const provider = useStore(s => s.provider);
+  const cli = boot?.providers?.find(p => p.id === provider);
 
   return (
     <Dialog open={open} onOpenChange={(o) => setState({ settingsOpen: o })}>
       <DialogContent className="bg-card text-foreground border-border">
         <DialogHeader>
-          <DialogTitle>设置</DialogTitle>
+          <DialogTitle>{cli?.name ?? providerLabel[provider]} 设置</DialogTitle>
         </DialogHeader>
 
-        {open && (boot ? <SettingsForm settings={settings} permModes={boot.permissionModes ?? DEFAULT_PERMS} />
+        {open && (boot ? <SettingsForm key={provider} settings={settings} permModes={cli?.permissionModes ?? boot.permissionModes ?? DEFAULT_PERMS} />
           : <p className="text-sm text-muted-foreground">正在读取权限设置…</p>)}
       </DialogContent>
     </Dialog>

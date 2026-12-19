@@ -1,7 +1,7 @@
 /* 会话列表 / 历史会话打开与增量刷新 / 持久化。对应旧 app.js 的会话列表分区。 */
 import { api, ApiError } from './api';
-import { getState, LS, nextKey, setState, settingsKey } from './store';
-import type { MessageHit, Msg, SessionMeta } from './types';
+import { getState, LS, nextKey, setState, settingsFor } from './store';
+import type { MessageHit, Msg, Provider, SessionMeta } from './types';
 import { closeChatSSE, connectChatSSE } from './stream';
 
 export function setHint(text: string, isErr = false) {
@@ -11,6 +11,7 @@ export function setHint(text: string, isErr = false) {
 export function persist() {
   const s = getState();
   LS.set('current', {
+    provider: s.provider,
     chatId: s.chatId,
     cwd: s.cwd,
     sessionId: s.sessionId,
@@ -72,11 +73,13 @@ function historySig(items: unknown[]): string {
 }
 
 interface SessionData {
+  provider?: Provider;
   id: string;
   recordKey?: string;
   cwd: string;
   model?: string | null;
   contextTokens?: number;
+  contextWindow?: number;
   items: Array<Omit<Msg, 'key'>>;
 }
 
@@ -99,7 +102,7 @@ function matchesHit(item: Omit<Msg, 'key'> | undefined, hit: MessageHit) {
 }
 
 // 搜索结果和普通会话共用打开序号，较早的异步请求不能把页面切回旧结果。
-type SessionRef = { id: string; cwd?: string; recordKey?: string; pendingChatId?: string };
+type SessionRef = { id: string; cwd?: string; recordKey?: string; pendingChatId?: string; restoreMode?: string };
 export async function openSession(s: SessionRef | MessageHit, signal?: AbortSignal) {
   const hit = 'match' in s ? s : undefined;
   const st = getState();
@@ -133,8 +136,12 @@ export async function openSession(s: SessionRef | MessageHit, signal?: AbortSign
     }
     const messages = assignKeys(items);
     closeChatSSE();
-    const { boot, settings } = getState();
+    const provider = data.provider ?? 'claude';
+    const { boot } = getState();
+    const settings = settingsFor(boot, provider);
+    const saved = 'restoreMode' in s && s.restoreMode;
     setState({
+      provider, settings,
       chatId: 's:' + s.id,
       sessionId: s.id,
       recordKey: data.recordKey,
@@ -142,11 +149,11 @@ export async function openSession(s: SessionRef | MessageHit, signal?: AbortSign
       modelId: data.model || '',
       cost: 0,
       contextTokens: typeof data.contextTokens === 'number' ? data.contextTokens : 0,
-      contextWindow: 0,
+      contextWindow: data.contextWindow || 0,
       status: 'idle',
       procAlive: false,
       runningInfo: null,
-      ...(settingsKey(boot) === 'remoteSettings' && { mode: settings.defPerm }),
+      mode: !boot?.remoteCap && saved ? saved : settings.defPerm,
       modeUserSet: false, // 切换会话：跟随该会话进程的实际配置（下次 state 广播同步）
       messages,
       searchTarget: hit ? { key: messages[hit.index].key, match: hit.match, jump: seq } : undefined,
@@ -198,11 +205,13 @@ export async function reloadOpenSession(recover = false) {
     };
     while (i < old.length && i < items.length && strip(old[i]) === strip(items[i])) i++;
     // 未发送的消息单独保存在 sendIssues；这里仅保留本地错误提示。
-    const local = old.slice(i).filter(m => m.role === 'system' && m.isError && !m.ts);
+    const savedErrors = new Set(items.slice(i).filter(m => m.role === 'system' && m.isError).map(m => m.text));
+    const local = old.slice(i).filter(m => m.role === 'system' && m.isError && !m.ts && !savedErrors.has(m.text));
     setState({
       histSig: sig,
       recordKey: data.recordKey ?? st.recordKey,
       contextTokens: typeof data.contextTokens === 'number' ? data.contextTokens : st.contextTokens,
+      contextWindow: data.contextWindow || st.contextWindow,
       messages: [...old.slice(0, i), ...assignKeys(items.slice(i)), ...local],
     });
   } catch { /* 网络抖动就等下一次通知 */ }
@@ -216,7 +225,7 @@ export function recentCwds(): string[] {
   return [...new Set([...fromSessions, ...saved])].filter(Boolean).slice(0, 10);
 }
 
-export function startNewChat(cwd: string) {
+export function startNewChat(cwd: string, provider: Provider) {
   if (!cwd) return;
   openSeq++;
   const list = [cwd, ...LS.get<string[]>('recentCwds', []).filter((c) => c !== cwd)].slice(0, 12);
@@ -226,8 +235,9 @@ export function startNewChat(cwd: string) {
   const st = getState();
   // 欢迎页允许先写后选目录，只转移无会话的草稿，仍由用户主动发送。
   const welcomeDraft = !st.chatId && st.drafts[''];
+  const settings = settingsFor(st.boot, provider);
   setState({
-    chatId,
+    chatId, provider, settings, modelId: '',
     ...(welcomeDraft && { drafts: { ...st.drafts, '': '', [chatId]: welcomeDraft } }),
     cwd,
     sessionId: null,
@@ -238,7 +248,7 @@ export function startNewChat(cwd: string) {
     status: 'idle',
     procAlive: false,
     runningInfo: null,
-    mode: getState().settings.defPerm || 'bypassPermissions',
+    mode: settings.defPerm,
     modeUserSet: false, // 新对话先用本地默认值；进程启动后再同步实际配置
     messages: [],
     searchTarget: undefined,

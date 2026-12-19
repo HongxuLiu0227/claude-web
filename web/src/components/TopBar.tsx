@@ -3,6 +3,7 @@ import { Ellipsis, LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } fr
 import { DropdownMenu } from 'radix-ui';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
+import { permissionLabel, providerLabel } from '@/lib/providers';
 import { closeChatSSE, closeProcess } from '@/lib/stream';
 import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -17,15 +18,7 @@ const STATUS_TEXT: Record<string, string> = {
   error: '出错',
 };
 
-const MODE_LABEL: Record<string, string> = {
-  bypassPermissions: '全自动',
-  manual: '人工审批',
-  acceptEdits: '自动改文件',
-  default: '默认（受限）',
-  plan: '只读规划',
-};
-
-const DEFAULT_PERMS = Object.keys(MODE_LABEL);
+const DEFAULT_PERMS = ['bypassPermissions', 'manual', 'acceptEdits', 'default', 'plan'];
 
 function resolveContextWindow(modelId: string, specifiedModel: string, tokens: number, reported: number): number {
   if (reported > 0 && reported >= tokens) return reported;
@@ -55,7 +48,9 @@ export function TopBar() {
   const mode = useStore((s) => s.mode);
   const theme = useStore((s) => s.theme);
   const boot = useStore((s) => s.boot);
-  const permModes = boot?.permissionModes ?? DEFAULT_PERMS;
+  const provider = useStore(s => s.provider);
+  const cli = boot?.providers?.find(p => p.id === provider);
+  const permModes = cli?.permissionModes ?? boot?.permissionModes ?? DEFAULT_PERMS;
   const cookieAuth = boot?.cookieAuth;
 
   const logout = async () => {
@@ -65,24 +60,29 @@ export function TopBar() {
   };
 
   const busy = status === 'running' || status === 'starting';
-  const ctxLimit = resolveContextWindow(modelId, specifiedModel, contextTokens, contextWindow);
+  const ctxLimit = provider === 'claude' ? resolveContextWindow(modelId, specifiedModel, contextTokens, contextWindow) : contextWindow;
   const estimate = contextWindow === ctxLimit ? '' : '约 ';
-  const ctxPct = contextTokens > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / ctxLimit) * 100))) : 0;
+  const ctxPct = contextTokens > 0 && ctxLimit > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / ctxLimit) * 100))) : 0;
+  const usage = [
+    provider === 'claude' && '$' + (cost || 0).toFixed(4),
+    contextTokens > 0 && '上下文 ' + formatCompactTokens(contextTokens) + (ctxLimit ? ' / ' + estimate + formatCompactTokens(ctxLimit) : ''),
+  ].filter(Boolean).join(' · ');
 
   const metaBits = [
-    sessionId ? `会话 ${sessionId.slice(0, 8)}` : '',
+    cli?.name ?? providerLabel[provider],
+    sessionId ? `会话 ${sessionId.split(':').at(-1)?.slice(0, 8)}` : '',
     modelId ? `模型 ${modelId}` : '',
     specifiedModel ? `指定 ${specifiedModel}` : '',
   ].filter(Boolean).join(' · ');
   const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || '未选择工作目录';
   const actions = [
     ...(procAlive ? [{
-      label: '释放后台进程', title: '释放后台 claude 进程（保留对话记录，下次发消息自动恢复）',
+      label: '释放后台进程', title: '释放后台进程（保留对话记录，下次发消息自动恢复）',
       icon: Power, run: () => void closeProcess(), color: 'hover:text-amber',
     }] : []),
     { label: theme === 'dark' ? '切换亮色主题' : '切换暗色主题',
       icon: theme === 'dark' ? Sun : Moon, run: toggleTheme },
-    { label: '设置', title: '设置（模型 / 额外参数 / 默认权限）',
+    { label: '设置', title: provider === 'claude' ? '设置（模型 / 额外参数 / 默认权限）' : '设置（模型 / 默认权限）',
       icon: SettingsIcon, run: () => setState({ settingsOpen: true }) },
     ...(cookieAuth ? [{
       label: '退出登录', icon: LogOut, run: () => void logout(), color: 'hover:text-destructive',
@@ -108,7 +108,7 @@ export function TopBar() {
         <div className="text-xs text-muted-foreground truncate">
           <span className="hidden lg:inline">{metaBits}</span>
           <span className={cn('lg:hidden', ctxPct >= 85 && 'text-destructive')}>
-            {contextTokens ? `上下文 ${estimate}${ctxPct}%` : modelId || specifiedModel}
+            {providerLabel[provider]}{ctxPct ? ` · ${estimate}${ctxPct}%` : ''}
           </span>
         </div>
       </div>
@@ -123,12 +123,12 @@ export function TopBar() {
         )}>
           {waiting ? '等待审批' : STATUS_TEXT[status] || '空闲'}
         </span>
-        <span className="hidden lg:inline text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
+        {provider === 'claude' && <span className="hidden lg:inline text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
           ${(cost || 0).toFixed(4)}
-        </span>
+        </span>}
         {contextTokens > 0 && (
           <span
-            title={`当前上下文 ${contextTokens.toLocaleString()} / ${estimate}${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 && !estimate ? ' · 接近上限，建议发 /compact 压缩' : ''}`}
+            title={ctxLimit ? `当前上下文 ${contextTokens.toLocaleString()} / ${estimate}${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 && !estimate && provider === 'claude' ? ' · 接近上限，建议发 /compact 压缩' : ''}` : usage}
             className={cn(
               'hidden lg:inline text-xs px-2 py-1 rounded-full border font-mono transition-colors',
               ctxPct >= 85
@@ -138,7 +138,7 @@ export function TopBar() {
                   : 'border-border text-muted-foreground',
             )}
           >
-            {estimate}{formatCompactTokens(contextTokens)} · {ctxPct}%
+            {estimate}{formatCompactTokens(contextTokens)}{ctxPct ? ` · ${ctxPct}%` : ' tokens'}
           </span>
         )}
 
@@ -158,7 +158,7 @@ export function TopBar() {
           <SelectContent>
             {permModes.map((m) => (
               <SelectItem key={m} value={m} className="text-xs">
-                {MODE_LABEL[m] || m}
+                {permissionLabel(provider, m)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -188,7 +188,7 @@ export function TopBar() {
               <DropdownMenu.Label className="px-3 py-2 text-xs leading-5 text-muted-foreground break-all">
                 <div>{cwd}</div>
                 <div>{metaBits}</div>
-                <div>${(cost || 0).toFixed(4)}{contextTokens > 0 && ` · 上下文 ${formatCompactTokens(contextTokens)} / ${estimate}${formatCompactTokens(ctxLimit)}`}</div>
+                {usage && <div>{usage}</div>}
               </DropdownMenu.Label>
               <DropdownMenu.Separator className="my-1 h-px bg-border" />
               {actions.map(({ label, icon: Icon, run }) => (

@@ -2,7 +2,7 @@
   "name": "claude-web-server",
   "version": "1.0.0",
   "private": true,
-  "description": "claude-web 服务端：Express 路由 + claude 进程管理 + 转录解析",
+  "description": "claude-web 服务端，负责 Express 路由、CLI 进程管理和转录解析",
   "main": "index.js",
   "dependencies": {
     "express": "^5.1.0",

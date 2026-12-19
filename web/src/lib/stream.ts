@@ -306,6 +306,12 @@ function handleStreamEvent(e: Record<string, unknown>) {
   }
   if (e.type === 'content_block_stop') {
     const b = t.map.get(e.index as number);
+    const final = e.content_block as Record<string, unknown> | undefined;
+    if (b?.type === 'text' && typeof final?.text === 'string') b.text = final.text;
+    if (b?.type === 'thinking' && typeof final?.thinking === 'string') {
+      b.text = final.thinking;
+      markDirty(t, b);
+    }
     if (b) finalizeBlock(t, b);
     flushPush(t);
   }
@@ -410,7 +416,7 @@ export function connectChatSSE(force = false): Promise<void> {
         case 'state': {
           const busy = msg.status === 'running' || msg.status === 'starting';
           if (busy) activitySeq++;
-          if (firstState && busy) recoverWhenIdle = true;
+          if (firstState && (busy || (msg.sessionId && !st.sessionId))) recoverWhenIdle = true;
           if (typeof msg.sessionId === 'string') rememberSession(msg.sessionId);
           if (firstState && reconnecting) {
             const current = getState();
@@ -565,7 +571,12 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
     setHint(st.boot ? '服务端版本较旧，请更新并重启服务后刷新页面。' : '尚未取得服务端启动信息，请稍后重试。', true);
     return;
   }
-  if (st.mode === 'manual' && !st.boot.permissionModes.includes('manual')) {
+  const cli = st.boot.providers?.find(p => p.id === st.provider);
+  if ((st.provider !== 'claude' && !cli) || (cli && !cli.version)) {
+    setHint('主机未检测到此 CLI，请运行 npm run doctor 检查安装后重启服务。', true);
+    return;
+  }
+  if (st.mode === 'manual' && !(cli?.permissionModes ?? st.boot.permissionModes).includes('manual')) {
     setHint('当前服务端不支持人工审批，请更新服务端或重新选择权限模式。', true);
     return;
   }
@@ -580,11 +591,13 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
   };
   const body = JSON.stringify({
     chatId, pageId, requestId, deliveryEpoch, cwd, text,
+    provider: st.provider,
+    recordKey: st.recordKey,
     images: images.length ? images.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
     sessionId: sessionId || undefined,
     permissionMode: st.mode,
     model: st.settings.model,
-    extraArgs: st.settings.extra,
+    extraArgs: st.provider === 'claude' ? st.settings.extra : undefined,
   });
   const limit = st.boot.maxMessageBytes ?? 32 * 1024 * 1024;
   if (body.length > limit || (body.length * 3 > limit && new Blob([body]).size > limit)) {
@@ -669,7 +682,7 @@ export async function closeProcess() {
     if (!stillCurrent()) return;
     if (turn) finishTurn(null);
     setState({ procAlive: false, status: 'idle', runningInfo: null });
-    setHint('已释放后台 claude 进程（保留对话记录，下次发消息自动恢复）');
+    setHint('已释放后台进程（保留对话记录，下次发消息自动恢复）');
   } catch (e) {
     if (stillCurrent()) setHint('释放进程失败：' + (e as Error).message, true);
   }

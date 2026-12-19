@@ -44,14 +44,16 @@ process.on('exit', () => logRec({ event: 'exit' }));
 if (HANG_EXIT) {
   // 挂住事件循环：stdin 关闭也不会自然退出，只能等 SIGKILL
   setInterval(() => { /* keep alive */ }, 60000);
-  process.on('SIGTERM', () => {
-    logRec({ event: 'sigterm' });
+  const onRetire = event => {
+    logRec({ event });
     if (LATE_RESULT) {
       // 迟到输出：已被服务端标记退役的进程，其 stdout 必须被隔离，不能影响当前状态
       emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, num_turns: 1, result: '迟到输出', session_id: SESSION, total_cost_usd: 0 });
       logRec({ event: 'late-result' });
     }
-  });
+  };
+  if (process.platform === 'win32') process.stdin.on('end', () => onRetire('eof'));
+  else process.on('SIGTERM', () => onRetire('sigterm'));
 } else {
   // 记录信号并优雅退出（保证 exit 记录一定写入，供时序断言）
   process.on('SIGTERM', () => { logRec({ event: 'sigterm' }); process.exit(0); });

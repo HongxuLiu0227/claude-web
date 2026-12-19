@@ -21,6 +21,7 @@ const PORT = 7800 + Math.floor(Math.random() * 900);
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'test-token-123';
 const IDLE_SEC = 3; // --idle-timeout 0.05 分钟
+const RETIRE_EVENT = process.platform === 'win32' ? 'eof' : 'sigterm';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-'));
 const FAKE_CLAUDE_HOME = path.join(TMP, 'claude-home');
 const MOCK_LOG = path.join(TMP, 'mock-log.jsonl');
@@ -30,6 +31,8 @@ const PRELOAD = path.join(TMP, 'isolated-home.cjs');
 fs.writeFileSync(PRELOAD, `require('os').homedir = () => ${JSON.stringify(TMP)};\n`);
 const TEST_ENV = {
   ...process.env,
+  CODEX_EXE: path.join(__dirname, 'mock-agent.js'),
+  AGY_EXE: path.join(__dirname, 'mock-agent.js'),
   NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --require ${JSON.stringify(PRELOAD)}`,
 };
 
@@ -864,9 +867,9 @@ async function main() {
       const iLast = s.inits[s.inits.length - 1];
       check('S5 SIGKILL 兜底后重启成功且用新配置', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
       // 时序证据：SIGTERM 旧进程 →（等待约 2s 终止失败 → SIGKILL → exit）→ 才启动新进程
-      const sig1 = readMockLog().find((r) => r.event === 'sigterm' && r.pid === s.inits[0].pid);
+      const sig1 = readMockLog().find((r) => r.event === RETIRE_EVENT && r.pid === s.inits[0].pid);
       const start2 = readMockLog().find((r) => r.event === 'start' && r.pid === iLast.pid);
-      check('S5 顺序：sigterm1 →(等旧进程终止)→ start2', !!sig1 && !!start2 && start2.t - sig1.t >= 1500, `Δt=${sig1 && start2 ? start2.t - sig1.t : '?'}ms`);
+      check('S5 顺序：请求退出 →(等旧进程终止)→ start2', !!sig1 && !!start2 && start2.t - sig1.t >= 1500, `Δt=${sig1 && start2 ? start2.t - sig1.t : '?'}ms`);
       s.close();
     }
 
@@ -990,8 +993,8 @@ async function main() {
       });
 
       // 等待旧进程收到终止信号，确保检查的是清理窗口，不是生成中或清理完成后。
-      const retiring = await waitFor(() => readMockLog().some((r) => r.event === 'sigterm' && r.pid === pid),
-        5000, label + '收到 SIGTERM');
+      const retiring = await waitFor(() => readMockLog().some((r) => r.event === RETIRE_EVENT && r.pid === pid),
+        5000, label + '收到退出请求');
       const blocked = await postChat(chatId, label + '中追加', { sessionId, extraArgs: '' });
       check(label + '过程中拒绝并发消息（409）', retiring && pidAlive(pid) && blocked.status === 409,
         `HTTP ${blocked.status}`);
