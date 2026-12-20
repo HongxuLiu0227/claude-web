@@ -11,6 +11,7 @@ const { createApprovals } = require('./approvals');
 
 const { providers, buildEnv, command } = require('./providers');
 const { createAgent } = require('./agent');
+const { observeClaudeQuota } = require('./quota');
 const { sessionProvider, resolveTranscript } = require('./transcripts');
 
 function log(...args) { console.log('[claude-web]', ...args); }
@@ -513,6 +514,7 @@ function closeAgent(chat, proc, error) {
 }
 
 function onEvent(chat, evt) {
+  if (chat.provider === 'claude' && (evt.type === 'rate_limit_event' || evt.usage_report)) observeClaudeQuota(evt);
   if (evt.type === 'control_request' || evt.type === 'control_cancel_request') {
     chat.proc.approvals.handle(evt);
     return;

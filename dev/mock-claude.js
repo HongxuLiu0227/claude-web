@@ -18,6 +18,20 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
+if (process.argv.includes('--safe-mode') && process.argv.includes('--no-session-persistence')) {
+  readline.createInterface({ input: process.stdin }).once('line', line => {
+    const frame = JSON.parse(line);
+    if (frame.type !== 'control_request' || frame.request?.subtype !== 'get_usage' || !frame.request.skip_behaviors) process.exit(1);
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: {
+      subtype: 'success', request_id: frame.request_id, response: { rate_limits_available: true, rate_limits: {
+        five_hour: { utilization: 23, resets_at: '2037-01-01T05:00:00Z' },
+        seven_day: { utilization: 75, resets_at: '2037-01-07T00:00:00Z' },
+      } },
+    } }) + '\n', () => process.exit(0));
+  });
+  return;
+}
+
 if (process.argv.includes('--bare')) {
   readline.createInterface({ input: process.stdin }).once('line', line => {
     const frame = JSON.parse(line);

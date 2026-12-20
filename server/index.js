@@ -3,6 +3,7 @@
  *   GET  /api/bootstrap         启动信息（CLI 路径/版本/支持的权限/默认 cwd）
  *   GET  /api/sessions          历史会话列表
  *   POST /api/cli/models        查询 CLI 可选模型与思考强度
+ *   POST /api/cli/quota         查询当前 CLI 账号的剩余额度和重置时间
  *   POST /api/cli/sessions      查看指定目录的终端会话，传 sessionId 则导入该会话的文本记录
  *   POST /api/sessions/search   历史消息全文搜索 {query,favoritesOnly?,offset?}
  *   GET  /api/session?id=       单个会话回放
@@ -42,6 +43,7 @@ const {
 const { providers, probeProviders } = require('./providers');
 const { readNativeSessions } = require('./cli-history');
 const { readModelOptions } = require('./model-options');
+const { readQuota } = require('./quota');
 const { readClaudeOptions } = require('./claude-options');
 const { globalClients, attach, broadcastSessionsChanged } = require('./channel');
 const { WebSocketServer } = require('ws');
@@ -167,6 +169,7 @@ app.get('/api/bootstrap', async (req, res) => {
   res.json({
     providers: list,
     modelOptions: true,
+    quota: true,
     // 保留原字段，旧页面仍按 Claude 的能力工作。
     claude: claude.bin,
     claudeVersion: claude.version,
@@ -240,6 +243,20 @@ app.post('/api/cli/models', async (req, res) => {
     res.json(model.trim() ? { ...data, efforts: selected?.efforts ?? [], defaultEffort: selected?.defaultEffort } : data);
   } catch (err) {
     res.status(503).json({ error: '无法查询模型列表：' + err.message });
+  }
+});
+
+app.post('/api/cli/quota', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { provider, refresh = false } = req.body || {};
+  if (typeof provider !== 'string' || !Object.hasOwn(providers, provider) || typeof refresh !== 'boolean'
+      || !(await probeProviders()).some(p => p.id === provider && p.version)) {
+    return res.status(400).json({ error: '请检查所选 CLI 和刷新选项' });
+  }
+  try {
+    res.json({ provider, ...await readQuota(provider, refresh) });
+  } catch {
+    res.status(503).json({ error: '暂时无法读取额度，请检查主机上的 CLI 版本和登录状态' });
   }
 });
 

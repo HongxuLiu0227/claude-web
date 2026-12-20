@@ -219,6 +219,26 @@ test('两个 CLI 共享网页协议，原生 ID 相同时也各自管理历史�
   await api('session/delete', records[1]);
 });
 
+test('查询额度只读、并发复用、按 CLI 区分，不传递账号原文', async t => {
+  const { api, log } = await start(t);
+  assert.equal((await api('bootstrap')).quota, true);
+  for (const provider of ['__proto__', 'claude', null]) await api('cli/quota', { provider }, 400);
+  await api('cli/quota', { provider: 'codex', refresh: 'true' }, 400);
+  const read = () => api('cli/quota', { provider: 'codex' });
+  const [a, b, agy] = await Promise.all([read(), read(), api('cli/quota', { provider: 'antigravity' })]);
+  assert.deepEqual(a, b);
+  assert.deepEqual(await read(), a);
+  assert.deepEqual(a.windows.map(w => w.remainingPercent), [87, 65]);
+  assert.equal(a.credits, '19.5');
+  assert.ok(!JSON.stringify(a).includes('private-account-info'));
+  assert.equal(agy.provider, 'antigravity');
+  assert.deepEqual(agy.windows.map(w => w.remainingPercent), [62, 40, 0, undefined]);
+  assert.equal(agy.windows[3].remainingCount, 8);
+  assert.equal(log().filter(l => l.method === 'account/rateLimits/read').length, 1);
+  assert.ok(!log().some(l => ['turn/start', 'thread/start', 'session/prompt'].includes(l.method)));
+  assert.deepEqual((await api('sessions')).sessions, []);
+});
+
 test('查询模型不投递消息，切换强度后继续原会话并记录实际档位', { timeout: 30000 }, async t => {
   const { api, cwd, stream, log } = await start(t);
   assert.equal((await api('bootstrap')).modelOptions, true);

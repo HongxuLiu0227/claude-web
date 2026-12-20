@@ -11,6 +11,19 @@ module.exports = async function providerChecks({ send, evaluate, click, typeIn, 
   const model = find('#model-select');
   const effort = find('#effort');
   const settings = find('header button[title^="设置（"]');
+  const quota = async (provider, details, summary = '') => {
+    const trigger = find('header [data-quota="' + provider + '"]');
+    await waitFor(trigger + '?.textContent.includes("额度' + summary + '")', provider + ' 顶栏额度');
+    await click(trigger);
+    await waitFor(dialog + '?.innerText.includes("更新于") && !' + dialog + '.getAnimations().length', '额度明细');
+    const content = await evaluate(dialog + '.innerText');
+    for (const detail of details) assert.ok(content.includes(detail), '缺少额度字段 ' + detail);
+    assert.ok(await evaluate(dialog + '.scrollWidth <= ' + dialog + '.clientWidth + 1'));
+    await click(button('刷新'));
+    await waitFor('!!' + button('刷新') + ' && !' + button('刷新') + '.disabled', '刷新完成');
+    await click(find('[role="dialog"] [data-slot="dialog-close"]'));
+    await waitFor('!' + dialog, '关闭额度明细');
+  };
   const checkIcon = async provider => {
     const icon = find('header img[data-provider-icon="' + provider + '"]');
     await waitFor(icon + '?.naturalWidth > 0 && document.querySelector(\'link[rel="icon"]\').href.endsWith("/cli/'
@@ -71,7 +84,9 @@ module.exports = async function providerChecks({ send, evaluate, click, typeIn, 
     assert.equal(blocks[1].result, '测试输出');
     assert.equal(blocks[2].text, '收到：' + text);
   };
+  await quota('claude', ['77%', '25%', '重置'], '25%');
   await create('codex');
+  await quota('codex', ['5 小时', '87%', '7 天', '65%', '19.5', '重置'], '65%');
   await openSettings(find('header button[title="选择模型和思考强度"]'));
   assert.deepEqual(await evaluate('[' + model + '.value, ' + effort + '.value]'), ['', '']);
   await choose(effort, 'high');
@@ -92,6 +107,8 @@ module.exports = async function providerChecks({ send, evaluate, click, typeIn, 
   assert.ok(await evaluate(effort + '.disabled'), '未知型号不沿用默认型号的档位');
   await saveSettings('codex-test-model', '');
   await create('antigravity');
+  await quota('antigravity', ['Gemini', '62%', '40%', 'Claude / GPT', '0%', '8 / 10 次']);
+  console.log('✅ 手机与桌面均可查看当前 CLI 的剩余额度、周期、重置时间并手动刷新');
   await openSettings();
   await choose(effort, 'high');
   await choose(model, 'mock-basic');

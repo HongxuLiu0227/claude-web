@@ -27,11 +27,19 @@ async function waitFor(fn, label) {
 }
 
 const sent = [];
+let resetAt;
 // result 会延迟触发列表重读，模拟接口必须与这一步的侧栏数据一致。
 let listedSessions = [];
 const server = http.createServer((req, res) => {
   if (req.url.startsWith('/api/')) {
     res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/cli/quota') {
+      resetAt ??= Date.now() + 1200;
+      const current = Date.now() < resetAt ? { remainingPercent: 0, resetAt } : { remainingPercent: 100 };
+      res.end(JSON.stringify({ provider: 'claude', updatedAt: Date.now(),
+        windows: [{ id: 'five_hour', label: '5 小时', ...current }] }));
+      return;
+    }
     // 桌面联调走真实读写，这里单独验证手机抽屉能显示写入错误。
     if (req.url === '/api/session/flags') {
       res.writeHead(500);
@@ -302,10 +310,15 @@ server.on('upgrade', (req, socket, head) => {
 
   // 模拟已登录、已有进程和上下文用量的手机视图，检查按钮实际命中区域，排除被隐藏的桌面版副本。
   await evaluate(`window.__cw.useStore.setState(s => ({
-    boot: { ...s.boot, cookieAuth: true }, cwd: '/tmp/work', procAlive: true,
+    boot: { ...s.boot, cookieAuth: true, quota: true,
+      providers: [{ id: 'claude', version: 'render-test', permissionModes: ['plan'] }] },
+    provider: 'claude', cwd: '/tmp/work', procAlive: true,
     contextTokens: 46000, cost: 0.123, mode: 'plan', sidebarOpen: false
   })); true`);
-  for (const width of [375, 430, 390]) {
+  const quotaText = "document.querySelector('[data-quota]')?.textContent";
+  await waitFor(() => evaluate(quotaText + " === '额度0%'"), '展示已耗尽的额度');
+  await waitFor(() => evaluate(quotaText + " === '额度100%'"), '额度重置后自动重新查询');
+  for (const width of [320, 375, 430, 390]) {
     await cdp('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true });
     await waitFor(() => evaluate('document.documentElement.clientWidth === ' + width), '手机视口 ' + width);
     const header = await evaluate(`(() => {
@@ -334,7 +347,7 @@ server.on('upgrade', (req, socket, head) => {
   await waitFor(() => hitPoint('设置'), '手机菜单设置入口可点击');
   await waitFor(() => hitPoint('退出登录'), '手机菜单退出登录入口可点击');
   assert.equal(uncaught.length, 0);
-  console.log('✅ 375/390/430px 顶栏无溢出、目录可见，390px 菜单内设置和退出登录均可点击');
+  console.log('✅ 320/375/390/430px 顶栏和额度无溢出、目录可见，390px 菜单内设置和退出登录均可点击');
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
   await browser?.close();
   for (const client of wss.clients) client.terminate();

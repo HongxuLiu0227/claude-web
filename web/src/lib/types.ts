@@ -13,6 +13,7 @@ export interface ProviderInfo {
 export interface BootInfo {
   providers?: ProviderInfo[];
   modelOptions?: boolean;
+  quota?: boolean;
   claude: string;
   claudeVersion: string | null;
   claudeHome: string;

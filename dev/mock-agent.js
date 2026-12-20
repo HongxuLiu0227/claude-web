@@ -9,6 +9,16 @@ if (args[0] === '--version') {
   console.log('mock-cli 1.0');
   process.exit(0);
 }
+if (args[0] === 'usage') {
+  if (args[1] !== '--json') throw new Error('expected --json');
+  console.log(JSON.stringify({ command: { data: { groups: [{ buckets: [
+    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.62, reset_time: '2037-01-01T04:00:00Z' },
+    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.4 },
+    { id: '3p-5h', window: '5h', remaining_fraction: 0 },
+    { id: '3p-weekly', window: 'weekly', remaining_count: 8, total_count: 10 },
+  ] }] } } }));
+  return;
+}
 const acp = args[0] === 'acp';
 if (!acp && args[0] !== 'app-server') throw new Error('unexpected subcommand');
 const provider = acp ? 'antigravity' : 'codex';
@@ -114,6 +124,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '终端' } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '回复' } });
       return respond(id, { sessionId: sid });
+    case 'account/rateLimits/read':
+      return respond(id, { rateLimits: {
+        primary: { usedPercent: 13, windowDurationMins: 300, resetsAt: 2114413200 },
+        secondary: { usedPercent: 35, windowDurationMins: 10080 },
+        credits: { balance: '19.5' }, extra: 'private-account-info',
+      } });
     case 'model/list': return respond(id, { data: [{
       model: 'mock-codex', displayName: 'Mock Codex', isDefault: true, defaultReasoningEffort: 'low',
       supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort })),

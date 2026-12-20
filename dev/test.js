@@ -742,6 +742,14 @@ async function main() {
         body: JSON.stringify({ provider: 'claude', model: 'sonnet' }),
       });
       check('S2 未登录不能探测模型', (await list(false)).status === 401);
+      const quota = auth => fetch(BASE + '/api/cli/quota', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth && { Authorization: 'Bearer ' + TOKEN }) },
+        body: JSON.stringify({ provider: 'claude' }),
+      });
+      check('S2 未登录不能查询额度', (await quota(false)).status === 401);
+      const limits = await quota(true);
+      check('S2 Claude 额度只返回剩余值且不缓存到浏览器', limits.headers.get('cache-control') === 'no-store'
+        && (await limits.json()).windows.map(w => w.remainingPercent).join() === '77,25');
       const catalog = await (await list(true)).json();
       check('S2 按 Claude 模型返回支持的档位', catalog.efforts.map(e => e.id).join() === 'low,high'
         && catalog.models.find(m => m.id === 'haiku')?.efforts.length === 0);

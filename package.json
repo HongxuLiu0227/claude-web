@@ -12,7 +12,7 @@
     "doctor": "node server/index.js --doctor",
     "dev": "concurrently \"node server/index.js --open false\" \"npm -w web run dev\"",
     "build": "npm run build -w web",
-    "test": "node --test dev/providers.test.js dev/model-options.test.js dev/claude-options.test.js && node dev/test.js"
+    "test": "node --test dev/providers.test.js dev/model-options.test.js dev/claude-options.test.js dev/antigravity-quota.test.js dev/codex-quota.test.js dev/claude-quota.test.js && node dev/test.js"
   },
   "engines": {
     "node": ">=18"

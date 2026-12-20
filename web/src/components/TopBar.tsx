@@ -5,6 +5,7 @@ import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
 import { effortLabel, permissionLabel, providerLabel } from '@/lib/providers';
 import { ProviderIcon } from '@/components/ProviderIcon';
+import { QuotaButton } from '@/components/QuotaButton';
 import { closeChatSSE, closeProcess } from '@/lib/stream';
 import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -53,6 +54,8 @@ export function TopBar() {
   const boot = useStore((s) => s.boot);
   const provider = useStore(s => s.provider);
   const cli = boot?.providers?.find(p => p.id === provider);
+  const loggedOut = useStore(s => s.loginRequired);
+  const showQuota = !!(boot?.quota && cli?.version && !loggedOut);
   const permModes = cli?.permissionModes ?? boot?.permissionModes ?? DEFAULT_PERMS;
   const cookieAuth = boot?.cookieAuth;
 
@@ -72,7 +75,7 @@ export function TopBar() {
   ].filter(Boolean).join(' · ');
 
   const effort = effortLabel(activeEffort || specifiedEffort || '');
-  const mobileDetails = [effort, ctxPct && `${estimate}${ctxPct}%`].filter(Boolean).join(' · ');
+  const mobileDetails = [effort, ctxPct && `上下文 ${estimate}${ctxPct}%`].filter(Boolean).join(' · ');
   const metaBits = [
     cli?.name ?? providerLabel[provider],
     effort ? `思考 ${effort}` : boot?.modelOptions ? '思考 默认' : '',
@@ -116,17 +119,23 @@ export function TopBar() {
         <span className="flex items-center gap-1 text-xs text-muted-foreground group-hover:text-foreground">
           <ProviderIcon provider={provider} className="size-3.5 shrink-0" />
           <span className="hidden lg:block truncate" title={metaBits}>{metaBits}</span>
-          <span className={cn('lg:hidden truncate', ctxPct >= 85 && 'text-destructive')}>
+          {showQuota && status !== 'idle' ? (
+            <span className={cn('lg:hidden truncate', status === 'error' ? 'text-destructive' : waiting ? 'text-amber' : 'text-primary')}>
+              {waiting ? '等待审批' : STATUS_TEXT[status]}
+            </span>
+          ) : <span className={cn('lg:hidden truncate', ctxPct >= 85 && 'text-destructive')}>
             <span className={cn(mobileDetails && 'max-sm:sr-only')}>{providerLabel[provider]}{mobileDetails && ' · '}</span>
             {mobileDetails}
-          </span>
+          </span>}
           <ChevronDown size={12} className="shrink-0" />
         </span>
       </button>
 
       <div className="flex items-center gap-1 lg:gap-2 shrink-0">
+        {showQuota && <QuotaButton key={provider} provider={provider} />}
         <span className={cn(
           'text-xs px-2 py-1 rounded-full border',
+          showQuota && 'max-lg:sr-only',
           status === 'idle' && 'text-green border-green/30',
           busy && !waiting && 'text-primary border-primary/30 animate-pulse',
           waiting && 'text-amber border-amber/40 bg-amber/10',
@@ -163,7 +172,7 @@ export function TopBar() {
             setHint('权限模式已切换，下一条消息生效');
           }}
         >
-          <SelectTrigger className="h-8 w-[110px] text-xs border-border bg-transparent">
+          <SelectTrigger className="h-8 w-[110px] max-sm:w-[96px] max-sm:px-2 max-sm:gap-1 text-xs border-border bg-transparent">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
