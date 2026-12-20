@@ -15,7 +15,7 @@ const ROOT = path.join(__dirname, '..');
 const DIST = path.join(ROOT, 'web', 'dist');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-render-guard-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 let browser;
 
 async function waitFor(fn, label) {
@@ -175,8 +175,8 @@ server.on('upgrade', (req, socket, head) => {
       { type: 'text', text: '看这张图' },
     ] }],
   })); true`);
-  await waitFor(() => evaluate("document.querySelectorAll('img').length >= 2 && !document.querySelector('button[title=\"发送\"]').disabled"), '待发缩略图与气泡图片渲染');
-  await evaluate("document.querySelector('main img').click(); true");
+  await waitFor(() => evaluate("document.querySelectorAll('main img[src^=\"data:image/png\"]').length === 2 && !document.querySelector('button[title=\"发送\"]').disabled"), '待发缩略图与气泡图片渲染');
+  await evaluate("document.querySelector('main img[alt=\"图片 1\"]').click(); true");
   await waitFor(() => evaluate("!!document.querySelector('[aria-label=\"图片预览\"]')"), '点击图片打开大图弹层');
   await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); true");
   await waitFor(() => evaluate("!document.querySelector('[aria-label=\"图片预览\"]')"), 'Esc 关闭大图弹层');

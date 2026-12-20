@@ -2,7 +2,7 @@
 /* 两个 RPC 后端将增量推给现有渲染器，整轮只落一份正文，避免快照和增量重复。 */
 const { randomUUID } = require('node:crypto');
 
-function createTurn(model, emit) {
+function createTurn(model, emit, effort = '') {
   const id = randomUUID();
   const content = [];
   const textBlocks = new Map();
@@ -69,7 +69,7 @@ function createTurn(model, emit) {
   function records(error) {
     const rows = [];
     if (content.length) {
-      rows.push({ type: 'assistant', message: { id, model, content, contextWindow, usage: { input_tokens: contextTokens } } });
+      rows.push({ type: 'assistant', message: { id, model, effort, content, contextWindow, usage: { input_tokens: contextTokens } } });
     }
     if (results.size) rows.push({ type: 'user', message: { content: [...results.values()] } });
     if (error) rows.push({ type: 'system', subtype: 'error', message: error });

@@ -353,6 +353,7 @@ function handleEvent(d: Record<string, unknown>) {
   if (d.type === 'system') {
     if (d.subtype === 'init') {
       if (typeof d.session_id === 'string') rememberSession(d.session_id);
+      if (typeof d.effort === 'string') setState({ activeEffort: d.effort });
       if (typeof d.model === 'string' && d.model !== getState().modelId) {
         setState({ modelId: d.model, contextWindow: 0 });
       }
@@ -442,6 +443,9 @@ export function connectChatSSE(force = false): Promise<void> {
               ? (msg.permissionMode as string)
               : getState().mode,
             modelId: (msg.model as string) || getState().modelId,
+            // 空进程的初始广播不能清除历史记录中最后一轮的强度。
+            activeEffort: typeof msg.effort === 'string' && (msg.procAlive || msg.model || msg.effort)
+              ? msg.effort : getState().activeEffort,
             contextWindow: msg.model && msg.model !== getState().modelId ? 0 : getState().contextWindow,
           });
           if (pendingChanged) persist();
@@ -580,6 +584,10 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
     setHint('当前服务端不支持人工审批，请更新服务端或重新选择权限模式。', true);
     return;
   }
+  if (st.settings.effort && !st.boot.modelOptions) {
+    setHint('当前服务端不支持思考强度，请更新服务端或在设置中改回 CLI 默认。', true);
+    return;
+  }
 
   // 只重用原文和图片。用户可以在重试前调整权限与模型，本次点击后固定配置。
   const takeDraft = !retry || ownsDraft(retry, st);
@@ -597,6 +605,7 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
     sessionId: sessionId || undefined,
     permissionMode: st.mode,
     model: st.settings.model,
+    effort: st.boot.modelOptions ? st.settings.effort || '' : undefined,
     extraArgs: st.provider === 'claude' ? st.settings.extra : undefined,
   });
   const limit = st.boot.maxMessageBytes ?? 32 * 1024 * 1024;

@@ -737,6 +737,17 @@ async function main() {
     /* ================= 场景 2：模型/额外参数变更 & 配置不变复用 ================= */
     {
       const c2 = 'model-' + Date.now();
+      const list = auth => fetch(BASE + '/api/cli/models', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth && { Authorization: 'Bearer ' + TOKEN }) },
+        body: JSON.stringify({ provider: 'claude', model: 'sonnet' }),
+      });
+      check('S2 未登录不能探测模型', (await list(false)).status === 401);
+      const catalog = await (await list(true)).json();
+      check('S2 按 Claude 模型返回支持的档位', catalog.efforts.map(e => e.id).join() === 'low,high'
+        && catalog.models.find(m => m.id === 'haiku')?.efforts.length === 0);
+      check('S2 拒绝无效思考强度', (await postChat(c2, 'invalid', { effort: 'bad' })).status === 400);
+      const duplicate = await postChat(c2, 'duplicate', { permissionMode: 'plan', effort: 'low', extraArgs: '--effort=high' });
+      check('S2 额外参数不能覆盖所选强度', duplicate.status === 409 && duplicate.body.error.includes('重复设置'));
       const s = openChatStream(c2);
       await postChat(c2, 'M1', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.results >= 1, 15000, 'S2 M1');
@@ -759,6 +770,10 @@ async function main() {
       await waitFor(() => s.results >= 4, 15000, 'S2 M4');
       const iM4 = s.inits[s.inits.length - 1];
       check('S2 配置不变复用同一进程（pid 相同）', iM4.pid === iM3.pid, `${iM3.pid} vs ${iM4.pid}`);
+      await postChat(c2, 'M5', { permissionMode: 'bypassPermissions', model: 'sonnet', extraArgs: '--mock-marker-xyz', effort: 'high' });
+      await waitFor(() => s.results >= 5, 15000, 'S2 M5');
+      const iM5 = s.inits.at(-1);
+      check('S2 只变更思考强度时重启并传入 --effort high', iM5.pid !== iM4.pid && argvHas(iM5.argv, '--effort', 'high'));
       s.close();
     }
 

@@ -1,6 +1,45 @@
 'use strict';
 /* Antigravity CLI 的 Agent Client Protocol (ACP v1)。CLI 自己负责文件和终端操作。 */
+const { configOption, antigravityVariant } = require('./model-options');
 const modes = { manual: 'default', acceptEdits: 'accept-edits', plan: 'plan' };
+
+async function configureModel(rpc, session, model, effort) {
+  const { sessionId } = session;
+  const config = key => configOption(session.configOptions, key);
+  const supports = (option, value) => option?.options.some(o => o.value === value);
+  const unsupported = () => new Error('当前 Antigravity 模型不支持所选思考强度，请重新选择');
+  async function set(option, value) {
+    if (option.currentValue === value) return;
+    const result = await rpc.call('session/set_config_option', { sessionId, configId: option.id, value });
+    // 切换模型后，只有新的配置才反映该模型支持的思考强度。
+    session.configOptions = result.configOptions;
+    if (result.configOptions?.find(o => o.id === option.id)?.currentValue !== value) {
+      throw new Error('Antigravity 未应用所选模型或思考强度');
+    }
+  }
+
+  const selector = config('model');
+  if (selector && (!model || selector.currentValue === model || supports(selector, model))) {
+    if (model) await set(selector, model);
+    const level = config('thought_level');
+    if (!effort || level) {
+      if (effort) {
+        if (!supports(level, effort)) throw unsupported();
+        await set(level, effort);
+      }
+      return { model: model || selector.currentValue, effort: effort || level?.currentValue || '' };
+    }
+  }
+
+  // 兼容旧版 ACP 和此前手填的完整 ID（如 gemini-4-neon-high）。
+  const variant = antigravityVariant(session, model, effort);
+  if (effort && !variant) throw unsupported();
+  const modelId = variant?.modelId || model || session.models?.currentModelId || '';
+  if (modelId && modelId !== session.models?.currentModelId) {
+    await rpc.call('session/set_model', { sessionId, modelId });
+  }
+  return { model: variant?.id || modelId, effort: variant?.effort || '' };
+}
 
 function antigravity(ctx) {
   const { rpc, approvals } = ctx;
@@ -9,7 +48,7 @@ function antigravity(ctx) {
   let part = 0;
   let previous;
 
-  async function open({ cwd, model, permissionMode }, resume) {
+  async function open({ cwd, model, effort, permissionMode }, resume) {
     const init = await rpc.initialize();
     const caps = init.agentCapabilities || {};
     imagesSupported = caps.promptCapabilities?.image;
@@ -23,16 +62,7 @@ function antigravity(ctx) {
     if (modeId && session.modes?.currentModeId !== modeId) {
       await rpc.call('session/set_mode', { sessionId, modeId });
     }
-    const config = session.configOptions?.find(c => c.category === 'model');
-    if (model && model !== session.models?.currentModelId && model !== config?.currentValue) {
-      // 新版 agy 的 configOptions 提供模型名，旧版的 modelId 还可能包含推理等级。
-      if (config?.options?.some(o => o.value === model)) {
-        await rpc.call('session/set_config_option', { sessionId, configId: config.id, value: model });
-      } else {
-        await rpc.call('session/set_model', { sessionId, modelId: model });
-      }
-    }
-    return { id: sessionId, model: model || session.models?.currentModelId || config?.currentValue || '' };
+    return { id: sessionId, ...await configureModel(rpc, { ...session, sessionId }, model, effort) };
   }
 
   async function prompt({ text, images }) {

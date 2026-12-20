@@ -5,6 +5,7 @@ import { api, initToken } from '@/lib/api';
 import { initTheme } from '@/lib/theme';
 import { applyBoot, LS, setState, settingsFor, useStore } from '@/lib/store';
 import type { BootInfo, Provider } from '@/lib/types';
+import { providerIcon, providerLabel } from '@/lib/providers';
 import { loadSessions, openSession, setHint } from '@/lib/sessions';
 import { closeChatSSE, connectChatSSE, send } from '@/lib/stream';
 import { connectGlobalEvents } from '@/lib/globalevents';
@@ -36,7 +37,7 @@ function boot() {
   const saved = LS.get<{
     provider?: Provider;
     chatId: string; cwd: string; sessionId: string | null; recordKey?: string;
-    mode: string; model: string; extra: string; pendingApproval?: boolean;
+    mode: string; model: string; effort?: string; extra: string; pendingApproval?: boolean;
   } | null>('current', null);
   if (saved && saved.chatId) {
     const provider = saved.provider ?? 'claude';
@@ -97,6 +98,12 @@ function trackViewport() {
 function AppContent() {
   const [scrollSlot, setScrollSlot] = useState<HTMLDivElement | null>(null);
   const loginRequired = useStore(s => s.loginRequired);
+  const provider = useStore(s => s.provider);
+  useEffect(() => {
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (icon) icon.href = providerIcon[provider];
+    document.title = providerLabel[provider] + ' Web';
+  }, [provider]);
   useLayoutEffect(trackViewport, []);
   useEffect(boot, []);
   useEffect(() => {

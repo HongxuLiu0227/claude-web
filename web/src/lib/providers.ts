@@ -1,6 +1,18 @@
 import type { Provider } from './types';
 
 export const providerLabel = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+export const providerIcon: Record<Provider, string> = {
+  claude: '/cli/claude.svg', codex: '/cli/codex.svg', antigravity: '/cli/antigravity.svg',
+};
+
+const effortNames: Record<string, string> = {
+  none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高',
+  xhigh: '超高', max: '最高', ultra: '极高', persistent: '持续',
+};
+
+export function effortLabel(id: string) {
+  return Object.hasOwn(effortNames, id) ? effortNames[id] : id;
+}
 
 export function permissionLabel(provider: Provider, mode: string, detail = false) {
   if (mode === 'manual') return detail ? '人工审批（由 CLI 请求确认）' : '人工审批';

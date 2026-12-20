@@ -323,6 +323,7 @@ function parseTranscriptDetail(lines, textMeta) {
   let lastAssistantId = null;
   let cwd = '';
   let model = null;
+  let effort = '';
   let contextTokens = 0;
   let contextWindow = 0;
 
@@ -380,6 +381,7 @@ function parseTranscriptDetail(lines, textMeta) {
       const msg = o.message;
       if (!msg || !Array.isArray(msg.content)) continue;
       if (msg.model) model = msg.model;
+      effort = typeof msg.effort === 'string' ? msg.effort : '';
       const tok = calcContextTokens(msg.usage);
       if (tok > 0) contextTokens = tok;
       if (Number.isFinite(msg.contextWindow)) contextWindow = msg.contextWindow;
@@ -416,6 +418,7 @@ function parseTranscriptDetail(lines, textMeta) {
   return {
     cwd,
     model,
+    effort,
     contextTokens,
     contextWindow,
     items: items.filter((it) => it.role !== 'assistant' || it.blocks.length),
@@ -476,6 +479,7 @@ function readSession({ id, provider, file, recordKey }) {
     id, provider, recordKey,
     cwd: detail.cwd,
     model: detail.model,
+    effort: detail.effort,
     contextTokens: detail.contextTokens,
     contextWindow: detail.contextWindow,
     items: detail.items,

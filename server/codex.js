@@ -11,21 +11,21 @@ function codex(ctx) {
   const { rpc, approvals } = ctx;
   let threadId;
 
-  async function open({ cwd, model, permissionMode }, resume) {
+  async function open({ cwd, model, effort, permissionMode }, resume) {
     await rpc.initialize();
     const result = await rpc.call(resume ? 'thread/resume' : 'thread/start', {
       ...(resume && { threadId: resume, excludeTurns: true }), cwd, ...(model && { model }),
       ...policy[permissionMode], approvalsReviewer: 'user',
     });
     threadId = result.thread.id;
-    return { id: threadId, model: result.model || model };
+    return { id: threadId, model: result.model || model, effort: effort || result.reasoningEffort || '' };
   }
 
-  async function prompt({ text, images }) {
+  async function prompt({ text, images, effort }) {
     const turn = ctx.turn;
     const input = images.map(img => ({ type: 'image', url: 'data:' + img.mediaType + ';base64,' + img.data }));
     if (text.trim()) input.push({ type: 'text', text, text_elements: [] });
-    const response = await rpc.call('turn/start', { threadId, input });
+    const response = await rpc.call('turn/start', { threadId, input, ...(effort && { effort }) });
     turn.turnId = response.turn.id;
   }
 

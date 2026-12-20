@@ -20,6 +20,7 @@ export const LS = {
 
 export interface Settings {
   model: string;
+  effort: string;
   extra: string;
   defPerm: string;
 }
@@ -38,6 +39,7 @@ interface Store {
   contextTokens: number; // 最新一轮 assistant 占用的上下文 token 数
   contextWindow: number; // CLI 报告的上下文窗口上限（0 表示按模型名自动推断）
   modelId: string; // 服务端实际返回的模型
+  activeEffort: string; // 当前进程报告的强度，与下轮设置分开
   mode: string; // 权限模式（用户的选择）
   modeUserSet: boolean; // 用户显式选过：state 广播不得覆盖（服务端广播的是进程实际配置）
   settings: Settings;
@@ -66,10 +68,10 @@ interface Store {
   loginRequired: boolean; // 服务端要求密码登录（远程访问模式），弹登录框并暂停重连
 }
 
-const defaultSettings: Settings = { model: '', extra: '', defPerm: 'bypassPermissions' };
+const defaultSettings: Settings = { model: '', effort: '', extra: '', defPerm: 'bypassPermissions' };
 
 export const useStore = create<Store>(() => {
-  const settings = LS.get('settings', defaultSettings);
+  const settings = settingsFor(null, 'claude');
   return {
     boot: null,
     provider: 'claude',
@@ -83,6 +85,7 @@ export const useStore = create<Store>(() => {
     contextTokens: 0,
     contextWindow: 0,
     modelId: '',
+    activeEffort: '',
     mode: settings.defPerm || 'bypassPermissions',
     modeUserSet: false,
     settings,

@@ -1,9 +1,10 @@
 /* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
-import { Ellipsis, LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { ChevronDown, Ellipsis, LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { DropdownMenu } from 'radix-ui';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
-import { permissionLabel, providerLabel } from '@/lib/providers';
+import { effortLabel, permissionLabel, providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import { closeChatSSE, closeProcess } from '@/lib/stream';
 import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -39,6 +40,8 @@ export function TopBar() {
   const sessionId = useStore((s) => s.sessionId);
   const modelId = useStore((s) => s.modelId);
   const specifiedModel = useStore((s) => s.settings.model);
+  const activeEffort = useStore(s => s.activeEffort);
+  const specifiedEffort = useStore(s => s.settings.effort);
   const status = useStore((s) => s.status);
   const waiting = useStore((s) => !!s.approvals.length);
   const procAlive = useStore((s) => s.procAlive);
@@ -68,11 +71,15 @@ export function TopBar() {
     contextTokens > 0 && '上下文 ' + formatCompactTokens(contextTokens) + (ctxLimit ? ' / ' + estimate + formatCompactTokens(ctxLimit) : ''),
   ].filter(Boolean).join(' · ');
 
+  const effort = effortLabel(activeEffort || specifiedEffort || '');
+  const mobileDetails = [effort, ctxPct && `${estimate}${ctxPct}%`].filter(Boolean).join(' · ');
   const metaBits = [
     cli?.name ?? providerLabel[provider],
-    sessionId ? `会话 ${sessionId.split(':').at(-1)?.slice(0, 8)}` : '',
+    effort ? `思考 ${effort}` : boot?.modelOptions ? '思考 默认' : '',
+    activeEffort && activeEffort !== specifiedEffort ? `下轮 ${specifiedEffort ? effortLabel(specifiedEffort) : 'CLI 默认'}` : '',
     modelId ? `模型 ${modelId}` : '',
-    specifiedModel ? `指定 ${specifiedModel}` : '',
+    specifiedModel && specifiedModel !== modelId ? `指定 ${specifiedModel}` : '',
+    sessionId ? `会话 ${sessionId.split(':').at(-1)?.slice(0, 8)}` : '',
   ].filter(Boolean).join(' · ');
   const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || '未选择工作目录';
   const actions = [
@@ -82,7 +89,7 @@ export function TopBar() {
     }] : []),
     { label: theme === 'dark' ? '切换亮色主题' : '切换暗色主题',
       icon: theme === 'dark' ? Sun : Moon, run: toggleTheme },
-    { label: '设置', title: provider === 'claude' ? '设置（模型 / 额外参数 / 默认权限）' : '设置（模型 / 默认权限）',
+    { label: '设置', title: provider === 'claude' ? '设置（模型 / 思考强度 / 额外参数 / 默认权限）' : '设置（模型 / 思考强度 / 默认权限）',
       icon: SettingsIcon, run: () => setState({ settingsOpen: true }) },
     ...(cookieAuth ? [{
       label: '退出登录', icon: LogOut, run: () => void logout(), color: 'hover:text-destructive',
@@ -100,18 +107,22 @@ export function TopBar() {
         <Menu size={18} />
       </button>
 
-      <div className="flex-1 min-w-0">
-        <div className="font-mono text-xs truncate" title={cwd}>
+      <button type="button" className="flex-1 min-w-0 text-left group py-1.5"
+        title="选择模型和思考强度" onClick={() => setState({ settingsOpen: true })}>
+        <span className="block font-mono text-xs truncate" title={cwd}>
           <span className="lg:hidden">{folder}</span>
           <span className="hidden lg:inline">{cwd || '未选择工作目录'}</span>
-        </div>
-        <div className="text-xs text-muted-foreground truncate">
-          <span className="hidden lg:inline">{metaBits}</span>
-          <span className={cn('lg:hidden', ctxPct >= 85 && 'text-destructive')}>
-            {providerLabel[provider]}{ctxPct ? ` · ${estimate}${ctxPct}%` : ''}
+        </span>
+        <span className="flex items-center gap-1 text-xs text-muted-foreground group-hover:text-foreground">
+          <ProviderIcon provider={provider} className="size-3.5 shrink-0" />
+          <span className="hidden lg:block truncate" title={metaBits}>{metaBits}</span>
+          <span className={cn('lg:hidden truncate', ctxPct >= 85 && 'text-destructive')}>
+            <span className={cn(mobileDetails && 'max-sm:sr-only')}>{providerLabel[provider]}{mobileDetails && ' · '}</span>
+            {mobileDetails}
           </span>
-        </div>
-      </div>
+          <ChevronDown size={12} className="shrink-0" />
+        </span>
+      </button>
 
       <div className="flex items-center gap-1 lg:gap-2 shrink-0">
         <span className={cn(

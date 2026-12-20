@@ -3,6 +3,7 @@ import { LoaderCircle, RefreshCw } from 'lucide-react';
 import { api } from '@/lib/api';
 import { openSession } from '@/lib/sessions';
 import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import type { MessageHit } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -116,7 +117,12 @@ export function MessageResults({ query, favoritesOnly }: { query: string; favori
               className={cn('search-hit block w-full rounded-lg px-3 py-2.5 mb-1 text-left hover:bg-accent/60',
                 active && 'bg-accent')}>
               <span className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span className="shrink-0 font-medium text-primary">{hit.role === 'user' ? '你' : providerLabel[hit.provider ?? 'claude']}</span>
+                <span className="flex shrink-0 items-center gap-1 font-medium text-primary">
+                  {hit.role === 'user' ? '你' : <>
+                    <ProviderIcon provider={hit.provider ?? 'claude'} className="size-3.5" />
+                    {providerLabel[hit.provider ?? 'claude']}
+                  </>}
+                </span>
                 <span className="truncate" title={hit.cwd}>{hit.title}</span>
                 {active && opening && <LoaderCircle size={13} className="shrink-0 animate-spin" aria-label="打开中" />}
               </span>

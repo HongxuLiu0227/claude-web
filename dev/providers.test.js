@@ -219,6 +219,53 @@ test('两个 CLI 共享网页协议，原生 ID 相同时也各自管理历史�
   await api('session/delete', records[1]);
 });
 
+test('查询模型不投递消息，切换强度后继续原会话并记录实际档位', { timeout: 30000 }, async t => {
+  const { api, cwd, stream, log } = await start(t);
+  assert.equal((await api('bootstrap')).modelOptions, true);
+  await api('cli/models', { provider: 'constructor' }, 400);
+  for (const provider of ['antigravity', 'codex']) {
+    const acp = provider === 'antigravity';
+    const model = acp ? 'mock-pro' : 'mock-codex';
+    const query = { provider, model };
+    const [list] = await Promise.all([api('cli/models', query), api('cli/models', query)]);
+    assert.deepEqual(list.efforts.map(o => o.id), ['low', 'high']);
+    if (acp) assert.deepEqual(list.models.find(m => m.id === 'mock-basic').efforts, []);
+    const calls = method => log().filter(l => l.provider === provider && l.method === method);
+    const prompts = () => calls(acp ? 'session/prompt' : 'turn/start');
+    assert.equal(calls('initialize').length, 1);
+    assert.equal(prompts().length, 0);
+    assert.equal((await api('sessions')).sessions.length, acp ? 0 : 1);
+    const chatId = 'n:select-' + provider;
+    const request = { ...query, cwd, chatId, text: '切换档位' };
+    await api('chat', { ...request, effort: ['low'] }, 400);
+    await api('chat', { ...request, model: '--help' }, 400);
+    const live = await stream(chatId);
+    const id = provider + ':same-id';
+    for (const effort of ['high', 'low', '']) {
+      live.frames.length = 0;
+      await api('chat', { ...request, effort });
+      await live.wait(m => m.d?.type === 'result');
+      const init = live.frames.find(m => m.d?.subtype === 'init').d;
+      assert.equal(init.session_id, id);
+      assert.equal(init.model, model);
+      const active = effort || (acp ? 'low' : '');
+      assert.equal(init.effort, active);
+      assert.ok(live.frames.some(m => m.k === 'state' && m.model === model && m.effort === active));
+      assert.equal((await api('session?id=' + id)).effort, active);
+    }
+    assert.equal(calls(acp ? 'session/resume' : 'thread/resume').length, 2);
+    assert.equal(prompts().length, 3);
+    if (acp) {
+      const settings = calls('session/set_config_option').map(l => [l.params.configId, l.params.value]);
+      assert.deepEqual(settings.slice(0, 2), [['model', model], ['thought_level', 'high']]);
+      await api('chat', { ...request, model: 'mock-basic', effort: 'high' });
+      await live.wait(m => m.k === 'error' && m.text.includes('思考强度'));
+      assert.equal(prompts().length, 3);
+    } else assert.deepEqual(prompts().map(l => l.params.effort), ['high', 'low', undefined]);
+    await api('close', { chatId });
+  }
+});
+
 test('Codex 只允许审批当前轮已展示的单个操作，不授予目录或会话权限', async () => {
   const changes = [{ path: 'note.md', diff: '+hello' }];
   const approvals = createApprovals({ canPrompt: () => true, changed() {} });
@@ -259,7 +306,7 @@ test('Antigravity 兼容 session/load 回放和模型选项，不接受永久授
     call(method, params) {
       calls.push({ method, params });
       return { modes: { currentModeId: 'default' }, configOptions: [
-        { category: 'model', id: 'm', currentValue: 'auto', options: [{ value: 'test' }] },
+        { category: 'model', id: 'm', currentValue: params.value || 'auto', options: [{ value: 'test' }] },
       ] };
     },
   };

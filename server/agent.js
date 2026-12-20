@@ -23,9 +23,9 @@ function createAgent({ chat, approvals, write, emit, fail }) {
       }
       const id = chat.provider + ':' + session.id;
       chat.recordKey = appendWebRecords(id, chat.recordKey, [{ type: 'user', cwd: chat.cwd, message }]);
-      if (!chat.ready) emit({ type: 'system', subtype: 'init', session_id: id, model: session.model });
+      if (!chat.ready) emit({ type: 'system', subtype: 'init', session_id: id, model: session.model, effort: session.effort });
       if (closed || ctx.stopping) return;
-      ctx.turn = createTurn(session.model, emit);
+      ctx.turn = createTurn(session.model, emit, session.effort);
       await client.prompt(req);
     } catch (err) {
       if (!closed && !ctx.stopping) fail(err);

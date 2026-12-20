@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { api } from '@/lib/api';
 import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import { openSession } from '@/lib/sessions';
 import { getState, setState } from '@/lib/store';
 import type { Provider } from '@/lib/types';
@@ -65,7 +66,10 @@ export function CliHistory({ provider, cwd, back }: { provider: Provider; cwd: s
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{providerLabel[provider]} 终端会话</DialogTitle>
+        <DialogTitle className="flex items-center gap-2 max-sm:justify-center">
+          <ProviderIcon provider={provider} className="size-5 shrink-0" />
+          {providerLabel[provider]} 终端会话
+        </DialogTitle>
         <DialogDescription>选择一条会话导入对话文字并继续。已导入的会话会打开网页记录。</DialogDescription>
       </DialogHeader>
       <div className="font-mono text-xs text-muted-foreground truncate" title={cwd}>{cwd}</div>

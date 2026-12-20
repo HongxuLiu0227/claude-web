@@ -5,6 +5,7 @@ import { setState, useStore } from '@/lib/store';
 import { api } from '@/lib/api';
 import { recentCwds, startNewChat } from '@/lib/sessions';
 import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import type { Provider } from '@/lib/types';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription,
@@ -88,8 +89,11 @@ function NewChatForm({
                   disabled={!p.version} aria-pressed={p.id === provider && !missing}
                   title={p.version ? p.name + ' · ' + p.version : '主机未检测到 ' + p.name}
                   onClick={() => setChoice(p.id)}
-                  className="min-h-10 rounded-lg text-xs font-medium text-muted-foreground transition-colors enabled:hover:text-foreground aria-pressed:bg-card aria-pressed:text-primary aria-pressed:shadow-sm disabled:opacity-60 sm:text-sm">
-                  {providerLabel[p.id]}
+                  className="min-h-10 min-w-0 rounded-lg py-1.5 text-xs font-medium text-muted-foreground transition-colors enabled:hover:text-foreground aria-pressed:bg-card aria-pressed:text-primary aria-pressed:shadow-sm disabled:opacity-60 sm:text-sm">
+                  <span className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5">
+                    <ProviderIcon provider={p.id} className="size-5 shrink-0" />
+                    <span className="max-w-full truncate">{providerLabel[p.id]}</span>
+                  </span>
                   {!p.version && <span className="block text-[10px]">未检测到</span>}
                 </button>
               ))}

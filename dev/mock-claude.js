@@ -18,6 +18,21 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
+if (process.argv.includes('--bare')) {
+  readline.createInterface({ input: process.stdin }).once('line', line => {
+    const frame = JSON.parse(line);
+    const models = [
+      { value: 'default', displayName: 'Default', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] },
+      { value: 'sonnet', displayName: 'Sonnet', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+      { value: 'haiku', displayName: 'Haiku' },
+    ];
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: {
+      subtype: 'success', request_id: frame.request_id, response: { models },
+    } }) + '\n', () => process.exit(0));
+  });
+  return;
+}
+
 // 故意启动失败模式：供测试「重启失败」场景（stderr + 非零退出）
 if (process.argv.includes('--mock-fail')) {
   process.stderr.write('mock: 故意启动失败\n');

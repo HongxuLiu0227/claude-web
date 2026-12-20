@@ -12,6 +12,15 @@ if (args[0] === '--version') {
 const acp = args[0] === 'acp';
 if (!acp && args[0] !== 'app-server') throw new Error('unexpected subcommand');
 const provider = acp ? 'antigravity' : 'codex';
+const levels = ['low', 'high'];
+let model = 'mock-agy';
+let effort = 'low';
+const agyModels = ['mock-agy', 'mock-pro', 'mock-basic'];
+function configOptions() {
+  const options = [{ id: 'model', currentValue: model, options: agyModels.map(value => ({ value })) }];
+  if (model !== 'mock-basic') options.push({ id: 'thought_level', currentValue: effort, options: levels.map(value => ({ value })) });
+  return options;
+}
 function log(data) {
   if (process.env.AGENT_LOG) fs.appendFileSync(process.env.AGENT_LOG,
     JSON.stringify({ pid: process.pid, provider, ...data }) + '\n');
@@ -105,6 +114,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '终端' } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '回复' } });
       return respond(id, { sessionId: sid });
+    case 'model/list': return respond(id, { data: [{
+      model: 'mock-codex', displayName: 'Mock Codex', isDefault: true, defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort })),
+    }] });
     case 'thread/start':
     case 'thread/resume':
       sid = p.threadId || sid;
@@ -112,7 +125,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'session/new':
     case 'session/resume':
       sid = p.sessionId || sid;
-      return respond(id, { sessionId: sid, models: { currentModelId: 'mock-agy' }, modes: { currentModeId: 'default' } });
+      return respond(id, { sessionId: sid, configOptions: configOptions(), models: {
+        currentModelId: 'mock-agy-low', availableModels: agyModels.flatMap(m => m === 'mock-basic'
+          ? [{ modelId: m }] : levels.map(e => ({ modelId: m + '-' + e }))),
+      }, modes: { currentModeId: 'default' } });
+    case 'session/set_config_option':
+      if (p.configId === 'model') model = p.value;
+      if (p.configId === 'thought_level') effort = p.value;
+      return respond(id, { configOptions: configOptions() });
+    case 'session/close':
     case 'session/set_mode':
     case 'session/set_model': return respond(id, {});
     case 'session/prompt': return prompt(id, p.prompt);

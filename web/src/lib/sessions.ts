@@ -19,6 +19,7 @@ export function persist() {
     recordKey: s.recordKey,
     mode: s.mode,
     model: s.settings.model,
+    effort: s.settings.effort,
     extra: s.settings.extra,
   });
 }
@@ -78,6 +79,7 @@ interface SessionData {
   recordKey?: string;
   cwd: string;
   model?: string | null;
+  effort?: string | null;
   contextTokens?: number;
   contextWindow?: number;
   items: Array<Omit<Msg, 'key'>>;
@@ -147,6 +149,7 @@ export async function openSession(s: SessionRef | MessageHit, signal?: AbortSign
       recordKey: data.recordKey,
       cwd: data.cwd || s.cwd || '',
       modelId: data.model || '',
+      activeEffort: data.effort || '',
       cost: 0,
       contextTokens: typeof data.contextTokens === 'number' ? data.contextTokens : 0,
       contextWindow: data.contextWindow || 0,
@@ -196,6 +199,12 @@ export async function reloadOpenSession(recover = false) {
       || current.status === 'running' || current.status === 'starting') return;
     const items = data.items || [];
     const sig = historySig(items);
+    // 转录可能落后于运行中的进程；优先使用实时配置。
+    if (!current.procAlive && current.modelId === st.modelId && current.activeEffort === st.activeEffort) {
+      const modelId = data.model || current.modelId;
+      const activeEffort = data.effort ?? current.activeEffort;
+      if (modelId !== current.modelId || activeEffort !== current.activeEffort) setState({ modelId, activeEffort });
+    }
     if (!items.length || (!recover && sig === st.histSig)) return;
     const old = st.messages;
     let i = 0;
@@ -237,7 +246,7 @@ export function startNewChat(cwd: string, provider: Provider) {
   const welcomeDraft = !st.chatId && st.drafts[''];
   const settings = settingsFor(st.boot, provider);
   setState({
-    chatId, provider, settings, modelId: '',
+    chatId, provider, settings, modelId: '', activeEffort: '',
     ...(welcomeDraft && { drafts: { ...st.drafts, '': '', [chatId]: welcomeDraft } }),
     cwd,
     sessionId: null,
@@ -287,7 +296,7 @@ export function clearDeletedSession(id: string) {
   openSeq++;
   closeChatSSE();
   setState({
-    chatId: '', cwd: '', sessionId: null, recordKey: undefined, modelId: '',
+    chatId: '', cwd: '', sessionId: null, recordKey: undefined, modelId: '', activeEffort: '',
     cost: 0, contextTokens: 0, contextWindow: 0, status: 'idle', procAlive: false,
     runningInfo: null, messages: [], searchTarget: undefined, histSig: '', sessions, sendIssues,
     hint: { text: '会话已删除', isErr: false },

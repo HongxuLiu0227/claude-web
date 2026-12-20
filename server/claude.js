@@ -66,6 +66,7 @@ function normalizeImages(raw) {
  * @property {string[]} pending   init 前积压的用户消息
  * @property {string} permissionMode
  * @property {string} model
+ * @property {string} effort
  * @property {string} extraArgs
  * @property {number} cost
  * @property {object|null} modelInfo
@@ -123,6 +124,7 @@ function getChat(id, cwd) {
       pending: [],             // 进程还没 init 时积压的用户消息
       permissionMode: REMOTE_CAP ? 'manual' : 'bypassPermissions',
       model: '',
+      effort: '',
       extraArgs: '',
       cost: 0,
       modelInfo: null,
@@ -156,6 +158,7 @@ function broadcastState(chat) {
     // 只有活进程才有实际运行权限；空会话不能用服务端占位值覆盖浏览器的默认选择。
     permissionMode: chat.proc && chat.spawnedConfig ? chat.spawnedConfig.permissionMode : null,
     model: chat.modelInfo ? chat.modelInfo.id : chat.model,
+    effort: chat.proc ? (chat.modelInfo?.effort ?? chat.effort) : null,
   });
 }
 
@@ -202,6 +205,7 @@ function buildArgs(chat) {
   a.push('--permission-mode', mode);
   if (mode === 'manual') a.push('--permission-prompt-tool', 'stdio');
   if (chat.model) a.push('--model', chat.model);
+  if (chat.effort) a.push('--effort', chat.effort);
   a.push(...splitArgs(effective.extraArgs));
   return a;
 }
@@ -213,6 +217,7 @@ function configMatches(chat) {
   return !!s
     && s.permissionMode === chat.permissionMode
     && s.model === chat.model
+    && s.effort === chat.effort
     && s.extraArgs === chat.extraArgs;
 }
 
@@ -227,6 +232,7 @@ function applyConfig(chat, req) {
   chat.provider = req.provider;
   chat.permissionMode = req.permissionMode;
   chat.model = req.model;
+  chat.effort = req.effort || '';
   chat.extraArgs = req.extraArgs;
 }
 
@@ -355,6 +361,7 @@ function spawnChat(chat) {
 
   chat.status = 'starting';
   chat.ready = false;
+  chat.modelInfo = null;
   chat.buffer = '';
   broadcastState(chat);
 
@@ -381,6 +388,7 @@ function spawnChat(chat) {
   chat.spawnedConfig = {
     permissionMode: chat.permissionMode,
     model: chat.model,
+    effort: chat.effort,
     extraArgs: chat.extraArgs,
   };
   chat.expectExit = false;
@@ -518,9 +526,10 @@ function onEvent(chat, evt) {
     }
     broadcastSessionsChanged();
   }
+  if (init && evt.effort == null) evt.effort = chat.effort;
   sseSend(chat, 'ev', { d: evt });
   if (init) {
-    chat.modelInfo = { id: evt.model, tools: (evt.tools || []).length };
+    chat.modelInfo = { id: evt.model, effort: evt.effort, tools: (evt.tools || []).length };
     chat.ready = true;
     const queued = chat.pending.splice(0);
     for (const q of queued) writeUserMessage(chat, q);
@@ -587,7 +596,7 @@ function writeUserMessage(chat, req) {
 }
 
 /**
- * 统一发送准入。req = { text, cwd, sessionId, permissionMode, model, extraArgs }。
+ * 统一发送准入。req = { text, cwd, sessionId, permissionMode, model, effort, extraArgs }。
  * 规则：先检查可接受，接受后才更新共享状态；拒绝的请求不改动 chat 的任何配置。
  * 正在生成 / 正在重启 / 正在清理旧进程 → 一律明确拒绝（包括配置相同的请求）。
  * 被接受的发送绑定不可变的 cwd / 文本 / 权限 / 模型 / 额外参数（pending 里带快照）。
@@ -606,6 +615,13 @@ function submitMessage(chat, req) {
   }
   if (chat.status === 'running') {
     return { ok: false, reason: '正在生成中，本条消息未执行，请稍后重发。' };
+  }
+  if (req.provider === 'claude' && req.extraArgs) {
+    for (const arg of splitArgs(req.extraArgs)) {
+      if ((req.model && /^--model(?:=|$)/.test(arg)) || (req.effort && /^--effort(?:=|$)/.test(arg))) {
+        return { ok: false, reason: '模型或思考强度重复设置，请移除额外参数中对应的选项。' };
+      }
+    }
   }
   if ((chat.id.startsWith('s:') && !sessionId) || (chat.provider && chat.provider !== req.provider)
       || (sessionId && sessionProvider(sessionId) !== req.provider)) {

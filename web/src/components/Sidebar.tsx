@@ -5,6 +5,7 @@ import { ChevronRight, Folder, FolderOpen, Pin, Plus, Search, Star, X } from 'lu
 import { Dialog } from 'radix-ui';
 import { LS, setState, useStore } from '@/lib/store';
 import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib/sessions';
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
@@ -234,8 +235,9 @@ function SidebarContent({
   return (
     <>
       <div className="sidebar-header flex items-center justify-between px-4 h-14 border-b border-border shrink-0">
-        <div className="sidebar-brand flex items-center gap-2 font-semibold">
-          <span className="text-primary text-lg">✦</span> Claude Web
+        <div className="sidebar-brand flex min-w-0 items-center gap-2 font-semibold max-lg:text-sm">
+          <ProviderIcon provider={provider} className="size-5 shrink-0" />
+          <span className="truncate">{providerLabel[provider]} Web</span>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -408,7 +410,10 @@ function SidebarContent({
                       {s.favorite && <Star size={12} aria-label="已收藏" className="shrink-0 fill-current text-amber" />}
                     </div>
                     <div className="flex gap-1.5 items-center text-xs text-muted-foreground mt-0.5">
-                      {s.provider && <span className="shrink-0">{providerLabel[s.provider]}</span>}
+                      <span className="flex min-w-0 items-center gap-1">
+                        <ProviderIcon provider={s.provider ?? 'claude'} className="size-3.5 shrink-0" />
+                        <span className="truncate">{providerLabel[s.provider ?? 'claude']}</span>
+                      </span>
                       {pinned && <span className="truncate" title={s.cwd}>{shortPath(s.cwd) || '未指定项目'} ·</span>}
                       <span className="shrink-0">{timeAgo(s.mtime)} · {s.msgs} 条</span>
                     </div>
