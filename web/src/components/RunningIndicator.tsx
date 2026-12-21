@@ -15,13 +15,13 @@ export function RunningIndicator() {
 
   if (!info) return null;
   const secs = now !== null ? Math.max(0, Math.round((now - info.startedAt) / 1000)) : 0;
-  let label = 'Claude 正在工作…';
+  let label = '正在工作…';
   if (secs >= 2) label += ` ${secs}s`;
   if (info.thinkingTokens) label += ` · 思考 ${info.thinkingTokens.toLocaleString()} tokens`;
 
   return (
-    <div className="flex items-center gap-2 py-1 text-xs text-muted-foreground">
-      <span className="run-dot" />
+    <div className="flex items-center gap-2">
+      <span className="run-dot shrink-0" />
       <span>{label}</span>
     </div>
   );

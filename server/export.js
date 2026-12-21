@@ -23,7 +23,7 @@ function closeFence(text) {
   return open ? text + (text.endsWith('\n') ? '' : '\n') + open : text;
 }
 
-function formatMarkdown(rawTitle, items) {
+function formatMarkdown(rawTitle, items, provider) {
   const title = rawTitle.replace(/[\p{Cc}\p{Cs}\p{Bidi_Control}\s]+/gu, ' ').trim() || '(无标题)';
   const heading = title.replace(/[\\`*_~\[\]#<>&|]/g, '\\$&');
   const sections = [];
@@ -40,7 +40,7 @@ function formatMarkdown(rawTitle, items) {
       }
     }
     if (!parts.length) continue;
-    const label = role === 'user' ? '你' : 'Claude';
+    const label = role === 'user' ? '你' : { codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude' }[provider];
     sections.push('## ' + label + '\n\n' + closeFence(parts.join('\n\n')));
   }
   return {
@@ -65,7 +65,7 @@ function exportSession(req, res) {
     return res.status(409).json({ error: '无法读取最新会话记录，请刷新列表后重试' });
   }
   if (!detail) return res.status(409).json({ error: '会话记录已变更，请刷新列表后重试' });
-  const data = formatMarkdown(loadCustomTitles()[id] || detail.title, detail.items);
+  const data = formatMarkdown(loadCustomTitles()[id] || detail.title, detail.items, target.provider);
   if (!data.messageCount) return res.status(422).json({ error: '这段会话没有可导出的消息' });
   res.json(data);
 }

@@ -21,6 +21,7 @@ const PORT = 7800 + Math.floor(Math.random() * 900);
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'test-token-123';
 const IDLE_SEC = 3; // --idle-timeout 0.05 分钟
+const RETIRE_EVENT = process.platform === 'win32' ? 'eof' : 'sigterm';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-test-'));
 const FAKE_CLAUDE_HOME = path.join(TMP, 'claude-home');
 const MOCK_LOG = path.join(TMP, 'mock-log.jsonl');
@@ -30,6 +31,8 @@ const PRELOAD = path.join(TMP, 'isolated-home.cjs');
 fs.writeFileSync(PRELOAD, `require('os').homedir = () => ${JSON.stringify(TMP)};\n`);
 const TEST_ENV = {
   ...process.env,
+  CODEX_EXE: path.join(__dirname, 'mock-agent.js'),
+  AGY_EXE: path.join(__dirname, 'mock-agent.js'),
   NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --require ${JSON.stringify(PRELOAD)}`,
 };
 
@@ -734,6 +737,25 @@ async function main() {
     /* ================= 场景 2：模型/额外参数变更 & 配置不变复用 ================= */
     {
       const c2 = 'model-' + Date.now();
+      const list = auth => fetch(BASE + '/api/cli/models', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth && { Authorization: 'Bearer ' + TOKEN }) },
+        body: JSON.stringify({ provider: 'claude', model: 'sonnet' }),
+      });
+      check('S2 未登录不能探测模型', (await list(false)).status === 401);
+      const quota = auth => fetch(BASE + '/api/cli/quota', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth && { Authorization: 'Bearer ' + TOKEN }) },
+        body: JSON.stringify({ provider: 'claude' }),
+      });
+      check('S2 未登录不能查询额度', (await quota(false)).status === 401);
+      const limits = await quota(true);
+      check('S2 Claude 额度只返回剩余值且不缓存到浏览器', limits.headers.get('cache-control') === 'no-store'
+        && (await limits.json()).windows.map(w => w.remainingPercent).join() === '77,25');
+      const catalog = await (await list(true)).json();
+      check('S2 按 Claude 模型返回支持的档位', catalog.efforts.map(e => e.id).join() === 'low,high'
+        && catalog.models.find(m => m.id === 'haiku')?.efforts.length === 0);
+      check('S2 拒绝无效思考强度', (await postChat(c2, 'invalid', { effort: 'bad' })).status === 400);
+      const duplicate = await postChat(c2, 'duplicate', { permissionMode: 'plan', effort: 'low', extraArgs: '--effort=high' });
+      check('S2 额外参数不能覆盖所选强度', duplicate.status === 409 && duplicate.body.error.includes('重复设置'));
       const s = openChatStream(c2);
       await postChat(c2, 'M1', { permissionMode: 'bypassPermissions' });
       await waitFor(() => s.results >= 1, 15000, 'S2 M1');
@@ -756,6 +778,10 @@ async function main() {
       await waitFor(() => s.results >= 4, 15000, 'S2 M4');
       const iM4 = s.inits[s.inits.length - 1];
       check('S2 配置不变复用同一进程（pid 相同）', iM4.pid === iM3.pid, `${iM3.pid} vs ${iM4.pid}`);
+      await postChat(c2, 'M5', { permissionMode: 'bypassPermissions', model: 'sonnet', extraArgs: '--mock-marker-xyz', effort: 'high' });
+      await waitFor(() => s.results >= 5, 15000, 'S2 M5');
+      const iM5 = s.inits.at(-1);
+      check('S2 只变更思考强度时重启并传入 --effort high', iM5.pid !== iM4.pid && argvHas(iM5.argv, '--effort', 'high'));
       s.close();
     }
 
@@ -864,9 +890,9 @@ async function main() {
       const iLast = s.inits[s.inits.length - 1];
       check('S5 SIGKILL 兜底后重启成功且用新配置', argvHas(iLast.argv, '--permission-mode', 'plan'), iLast.argv.join(' '));
       // 时序证据：SIGTERM 旧进程 →（等待约 2s 终止失败 → SIGKILL → exit）→ 才启动新进程
-      const sig1 = readMockLog().find((r) => r.event === 'sigterm' && r.pid === s.inits[0].pid);
+      const sig1 = readMockLog().find((r) => r.event === RETIRE_EVENT && r.pid === s.inits[0].pid);
       const start2 = readMockLog().find((r) => r.event === 'start' && r.pid === iLast.pid);
-      check('S5 顺序：sigterm1 →(等旧进程终止)→ start2', !!sig1 && !!start2 && start2.t - sig1.t >= 1500, `Δt=${sig1 && start2 ? start2.t - sig1.t : '?'}ms`);
+      check('S5 顺序：请求退出 →(等旧进程终止)→ start2', !!sig1 && !!start2 && start2.t - sig1.t >= 1500, `Δt=${sig1 && start2 ? start2.t - sig1.t : '?'}ms`);
       s.close();
     }
 
@@ -990,8 +1016,8 @@ async function main() {
       });
 
       // 等待旧进程收到终止信号，确保检查的是清理窗口，不是生成中或清理完成后。
-      const retiring = await waitFor(() => readMockLog().some((r) => r.event === 'sigterm' && r.pid === pid),
-        5000, label + '收到 SIGTERM');
+      const retiring = await waitFor(() => readMockLog().some((r) => r.event === RETIRE_EVENT && r.pid === pid),
+        5000, label + '收到退出请求');
       const blocked = await postChat(chatId, label + '中追加', { sessionId, extraArgs: '' });
       check(label + '过程中拒绝并发消息（409）', retiring && pidAlive(pid) && blocked.status === 409,
         `HTTP ${blocked.status}`);

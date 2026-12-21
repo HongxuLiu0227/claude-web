@@ -3,8 +3,9 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { api, initToken } from '@/lib/api';
 import { initTheme } from '@/lib/theme';
-import { applyBoot, LS, setState, useStore } from '@/lib/store';
-import type { BootInfo } from '@/lib/types';
+import { applyBoot, LS, setState, settingsFor, useStore } from '@/lib/store';
+import type { BootInfo, Provider } from '@/lib/types';
+import { providerIcon, providerLabel } from '@/lib/providers';
 import { loadSessions, openSession, setHint } from '@/lib/sessions';
 import { closeChatSSE, connectChatSSE, send } from '@/lib/stream';
 import { connectGlobalEvents } from '@/lib/globalevents';
@@ -26,27 +27,31 @@ function boot() {
   api<BootInfo>('/api/bootstrap')
     .then((b) => {
       applyBoot(b);
-      if (!b.claudeVersion) {
-        setHint('找不到可用的 claude 命令，在终端运行 `node server/index.js --doctor` 查看诊断', true);
+      if (!b.claudeVersion && !b.providers?.some(p => p.version)) {
+        setHint('未检测到可用的 CLI，请在主机终端运行 npm run doctor 查看诊断', true);
       }
     })
     .catch((e) => setHint('无法连接服务端：' + (e as Error).message, true));
 
   /* 恢复上次的会话状态 */
   const saved = LS.get<{
+    provider?: Provider;
     chatId: string; cwd: string; sessionId: string | null; recordKey?: string;
-    mode: string; model: string; extra: string; pendingApproval?: boolean;
+    mode: string; model: string; effort?: string; extra: string; pendingApproval?: boolean;
   } | null>('current', null);
   if (saved && saved.chatId) {
-    setState({ mode: saved.mode || getDefaultPerm() });
+    const provider = saved.provider ?? 'claude';
+    const settings = settingsFor(null, provider);
+    setState({ provider, settings, mode: saved.mode || settings.defPerm });
     if (saved.sessionId) {
       void openSession({
         id: saved.sessionId, cwd: saved.cwd, recordKey: saved.recordKey,
+        restoreMode: saved.mode,
         pendingChatId: saved.pendingApproval ? saved.chatId : undefined,
       });
     } else {
       setState({ chatId: saved.chatId, cwd: saved.cwd });
-      if (saved.pendingApproval) void connectChatSSE();
+      if (saved.pendingApproval || provider !== 'claude') void connectChatSSE();
     }
   }
 
@@ -64,10 +69,6 @@ function boot() {
     window.removeEventListener('beforeunload', onUnload);
     closeChatSSE();
   };
-}
-
-function getDefaultPerm() {
-  return useStore.getState().settings.defPerm || 'bypassPermissions';
 }
 
 /* 调试/自动化测试钩子（纯本机工具，页面本来就只服务 127.0.0.1） */
@@ -97,6 +98,12 @@ function trackViewport() {
 function AppContent() {
   const [scrollSlot, setScrollSlot] = useState<HTMLDivElement | null>(null);
   const loginRequired = useStore(s => s.loginRequired);
+  const provider = useStore(s => s.provider);
+  useEffect(() => {
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (icon) icon.href = providerIcon[provider];
+    document.title = providerLabel[provider] + ' Web';
+  }, [provider]);
   useLayoutEffect(trackViewport, []);
   useEffect(boot, []);
   useEffect(() => {

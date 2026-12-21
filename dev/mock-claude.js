@@ -18,6 +18,35 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
+if (process.argv.includes('--safe-mode') && process.argv.includes('--no-session-persistence')) {
+  readline.createInterface({ input: process.stdin }).once('line', line => {
+    const frame = JSON.parse(line);
+    if (frame.type !== 'control_request' || frame.request?.subtype !== 'get_usage' || !frame.request.skip_behaviors) process.exit(1);
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: {
+      subtype: 'success', request_id: frame.request_id, response: { rate_limits_available: true, rate_limits: {
+        five_hour: { utilization: 23, resets_at: '2037-01-01T05:00:00Z' },
+        seven_day: { utilization: 75, resets_at: '2037-01-07T00:00:00Z' },
+      } },
+    } }) + '\n', () => process.exit(0));
+  });
+  return;
+}
+
+if (process.argv.includes('--bare')) {
+  readline.createInterface({ input: process.stdin }).once('line', line => {
+    const frame = JSON.parse(line);
+    const models = [
+      { value: 'default', displayName: 'Default', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] },
+      { value: 'sonnet', displayName: 'Sonnet', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+      { value: 'haiku', displayName: 'Haiku' },
+    ];
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: {
+      subtype: 'success', request_id: frame.request_id, response: { models },
+    } }) + '\n', () => process.exit(0));
+  });
+  return;
+}
+
 // 故意启动失败模式：供测试「重启失败」场景（stderr + 非零退出）
 if (process.argv.includes('--mock-fail')) {
   process.stderr.write('mock: 故意启动失败\n');
@@ -44,14 +73,16 @@ process.on('exit', () => logRec({ event: 'exit' }));
 if (HANG_EXIT) {
   // 挂住事件循环：stdin 关闭也不会自然退出，只能等 SIGKILL
   setInterval(() => { /* keep alive */ }, 60000);
-  process.on('SIGTERM', () => {
-    logRec({ event: 'sigterm' });
+  const onRetire = event => {
+    logRec({ event });
     if (LATE_RESULT) {
       // 迟到输出：已被服务端标记退役的进程，其 stdout 必须被隔离，不能影响当前状态
       emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, num_turns: 1, result: '迟到输出', session_id: SESSION, total_cost_usd: 0 });
       logRec({ event: 'late-result' });
     }
-  });
+  };
+  if (process.platform === 'win32') process.stdin.on('end', () => onRetire('eof'));
+  else process.on('SIGTERM', () => onRetire('sigterm'));
 } else {
   // 记录信号并优雅退出（保证 exit 记录一定写入，供时序断言）
   process.on('SIGTERM', () => { logRec({ event: 'sigterm' }); process.exit(0); });

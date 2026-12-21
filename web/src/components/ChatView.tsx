@@ -6,6 +6,7 @@ import { setState, useStore } from '@/lib/store';
 import { belongsTo } from '@/lib/delivery';
 import type { Msg } from '@/lib/types';
 import { MessageItem } from './MessageItem';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import { ErrorBoundary } from './ErrorBoundary';
 
 type ScrollSlot = { scrollSlot: HTMLDivElement | null };
@@ -201,10 +202,11 @@ function SearchTarget({ match, located, children }: { match: string; located: Re
 }
 
 function EmptyState({ hasChat }: { hasChat: boolean }) {
+  const provider = useStore(s => s.provider);
   return (
     <div className="h-full overflow-y-auto text-muted-foreground select-none">
       <div className="min-h-full flex flex-col items-center justify-center gap-3 p-3 text-center">
-        <div className="text-5xl text-primary drop-shadow-[0_0_24px_rgba(122,162,247,0.45)]">✦</div>
+        <ProviderIcon provider={provider} className="size-12 text-foreground" />
         <div className="text-base font-medium text-foreground">开始一个新的对话</div>
         {hasChat ? (
           <div className="text-xs">

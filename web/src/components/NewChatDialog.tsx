@@ -4,12 +4,16 @@ import { FolderOpen } from 'lucide-react';
 import { setState, useStore } from '@/lib/store';
 import { api } from '@/lib/api';
 import { recentCwds, startNewChat } from '@/lib/sessions';
+import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
+import type { Provider } from '@/lib/types';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { RemoteFolderPicker } from './RemoteFolderPicker';
+import { CliHistory } from './CliHistory';
 
 function NewChatForm({
   initialCwd,
@@ -19,9 +23,15 @@ function NewChatForm({
   recents: string[];
 }) {
   const boot = useStore(s => s.boot);
+  const active = useStore(s => s.provider);
+  const [choice, setChoice] = useState<Provider>();
+  const available = boot?.providers?.filter(p => p.version);
+  const provider = choice ?? available?.find(p => p.id === active)?.id ?? available?.[0]?.id ?? active;
+  const missing = available?.length === 0;
   const remote = boot?.remoteCap === true;
   const canBrowse = boot?.remoteCap === false || (remote && boot.remoteFolders);
   const [browsing, setBrowsing] = useState(false);
+  const [history, setHistory] = useState(false);
   const [value, setValue] = useState(initialCwd);
   const [typed, setTyped] = useState(false);
   const [note, setNote] = useState('');
@@ -47,22 +57,24 @@ function NewChatForm({
     }
   };
 
+  // 只有手工粘贴的路径需要移除包在外面的成对引号，目录名本身可含尾部空格或引号。
+  const cwd = typed ? value.trim().replace(/^(["'])(.*)\1$/, '$2') : value;
   const confirm = () => {
-    // 只有手工粘贴的路径需要移除包在外面的成对引号，目录名本身可含尾部空格或引号。
-    const v = typed ? value.trim().replace(/^(["'])(.*)\1$/, '$2') : value;
-    if (!v) { setNote('请填写工作目录'); return; }
-    startNewChat(v);
+    if (!cwd) { setNote('请填写工作目录'); return; }
+    if (!boot || missing) return;
+    startNewChat(cwd, provider);
   };
 
   return (
     <DialogContent className="gap-3 rounded-2xl bg-card text-foreground border-border"
       onEscapeKeyDown={event => {
-        if (browsing) {
+        if (browsing || history) {
           event.preventDefault();
-          if (!event.isComposing) setBrowsing(false);
+          if (!event.isComposing) { setBrowsing(false); setHistory(false); }
         }
       }}>
-      {browsing ? <RemoteFolderPicker onSelect={choose} onCancel={() => setBrowsing(false)} /> : (
+      {history ? <CliHistory cwd={cwd} provider={provider} back={() => setHistory(false)} />
+        : browsing ? <RemoteFolderPicker onSelect={choose} onCancel={() => setBrowsing(false)} /> : (
         <>
           <DialogHeader>
             <DialogTitle>新建对话</DialogTitle>
@@ -70,6 +82,23 @@ function NewChatForm({
               {remote ? '选择远程电脑上的工作目录' : '选择这次对话使用的工作目录'}
             </DialogDescription>
           </DialogHeader>
+          {boot?.providers && (
+            <div role="group" aria-label="使用的 CLI" className="grid grid-cols-3 gap-1 rounded-xl bg-secondary p-1">
+              {boot.providers.map(p => (
+                <button key={p.id} type="button" data-provider={p.id}
+                  disabled={!p.version} aria-pressed={p.id === provider && !missing}
+                  title={p.version ? p.name + ' · ' + p.version : '主机未检测到 ' + p.name}
+                  onClick={() => setChoice(p.id)}
+                  className="min-h-10 min-w-0 rounded-lg py-1.5 text-xs font-medium text-muted-foreground transition-colors enabled:hover:text-foreground aria-pressed:bg-card aria-pressed:text-primary aria-pressed:shadow-sm disabled:opacity-60 sm:text-sm">
+                  <span className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5">
+                    <ProviderIcon provider={p.id} className="size-5 shrink-0" />
+                    <span className="max-w-full truncate">{providerLabel[p.id]}</span>
+                  </span>
+                  {!p.version && <span className="block text-[10px]">未检测到</span>}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex gap-2">
             <Input
               value={value}
@@ -91,7 +120,7 @@ function NewChatForm({
             )}
           </div>
           {recents.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 max-sm:max-h-[clamp(3rem,calc(var(--view-height)-14rem),15rem)] overflow-y-auto overscroll-contain">
+            <div className="flex flex-wrap gap-1.5 max-sm:max-h-[clamp(2.5rem,calc(var(--view-height)-18rem),15rem)] overflow-y-auto overscroll-contain">
               {recents.map((r) => (
                 <button
                   key={r}
@@ -106,11 +135,14 @@ function NewChatForm({
             </div>
           )}
           <DialogFooter className="items-center flex-row">
-            <span className="flex-1 text-xs text-destructive" role="alert">{note}</span>
+            {provider !== 'claude' && !missing && (
+              <Button type="button" variant="outline" disabled={!cwd} onClick={() => setHistory(true)}>终端会话</Button>
+            )}
+            <span className="flex-1 text-xs text-destructive" role="alert">{missing ? '请运行 npm run doctor 检查安装' : note}</span>
             <Button type="button" variant="ghost" onClick={() => setState({ newChatOpen: false })}>
               取消
             </Button>
-            <Button type="button" onClick={confirm}>开始</Button>
+            <Button type="button" disabled={!boot || missing} onClick={confirm}>开始</Button>
           </DialogFooter>
         </>
       )}

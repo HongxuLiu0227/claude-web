@@ -4,6 +4,8 @@ import { memo } from 'react';
 import { LoaderCircle, RefreshCw, RotateCcw, X } from 'lucide-react';
 import { imageDataUrl } from '@/lib/image';
 import { setState, useStore } from '@/lib/store';
+import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import { dismissIssue, ownsDraft, userMessage } from '@/lib/delivery';
 import { retryMessage } from '@/lib/stream';
 import type { Block, Msg, SendIssue } from '@/lib/types';
@@ -98,6 +100,17 @@ function IssueMessage({ issue, noticeOnly }: { issue: SendIssue; noticeOnly: boo
   );
 }
 
+function AssistantHeader({ live }: { live: boolean }) {
+  const provider = useStore(s => s.provider);
+  return (
+    <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">
+      <ProviderIcon provider={provider} className="size-4 shrink-0" />
+      <span className="font-medium">{providerLabel[provider]}</span>
+      {live && <RunningIndicator />}
+    </div>
+  );
+}
+
 export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; live: boolean }) {
   if (msg.issue) return <IssueMessage issue={msg.issue} noticeOnly={msg.role === 'system'} />;
   if (msg.role === 'system') {
@@ -113,7 +126,7 @@ export const MessageItem = memo(function MessageItem({ msg, live }: { msg: Msg; 
   const blocks = msg.blocks || [];
   return (
     <div className="mx-auto max-w-[900px] px-4 md:px-6 py-2">
-      {live && <RunningIndicator />}
+      <AssistantHeader live={live} />
       {blocks.map((b, i) => (
         <BlockView key={i} block={b} live={live && !!b && b.type === 'tool_use'} />
       ))}

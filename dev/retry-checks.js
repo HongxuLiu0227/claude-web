@@ -116,7 +116,7 @@ module.exports = async function retryChecks({
   await waitFor(enabled(retry), 'T13 正式会话能找回原失败项');
   check('T13 新对话从历史重开后保留失败图文', await evaluate(`
     document.querySelector('main').innerText.includes('T13-最初图文') &&
-    document.querySelector('main img')?.src.endsWith(window.__retry.oldImage.data)`));
+    document.querySelector('main img[alt="图片 1"]')?.src.endsWith(window.__retry.oldImage.data)`));
 
   /* T14：服务已换代，不能根据空回执推断旧请求可重发。 */
   await newChat();
