@@ -52,8 +52,8 @@ test('Claude get_usage 只读控制响应，百分比区分 1% 和 100%，不泄
   assert.deepEqual(await readClaudeQuota(), { windows: [
     { id: 'five_hour', label: '5 小时', remainingPercent: 99, resetAt: Date.UTC(2030, 0, 1) },
     { id: 'seven_day', label: '7 天', remainingPercent: 0 },
-    { id: 'seven_day_sonnet', label: 'Sonnet · 7 天', remainingPercent: 100 },
-    { id: 'model:Fable', label: 'Fable · 7 天', remainingPercent: 54.5 },
+    { id: 'seven_day_sonnet', label: 'Sonnet · 7 天', modelScope: 'sonnet', period: 'weekly', remainingPercent: 100 },
+    { id: 'model:Fable', label: 'Fable · 7 天', modelScope: 'fable', period: 'weekly', remainingPercent: 54.5 },
   ] });
 });
 
@@ -88,7 +88,7 @@ test('Claude /usage 助手消息可包含按模型区分的额度', () => {
     { kind: 'weekly_scoped', group: 'weekly', scope: { model: { display_name: 'Opus' } }, percent: 28 },
   ] } } }), { windows: [
     { id: 'five_hour', label: '5 小时', remainingPercent: 40 },
-    { id: 'weekly_scoped:Opus', label: 'Opus · 7 天', remainingPercent: 72 },
+    { id: 'weekly_scoped:Opus', label: 'Opus · 7 天', modelScope: 'opus', period: 'weekly', remainingPercent: 72 },
   ] });
 });
 

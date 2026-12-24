@@ -26,6 +26,10 @@ if (process.argv.includes('--safe-mode') && process.argv.includes('--no-session-
       subtype: 'success', request_id: frame.request_id, response: { rate_limits_available: true, rate_limits: {
         five_hour: { utilization: 23, resets_at: '2037-01-01T05:00:00Z' },
         seven_day: { utilization: 75, resets_at: '2037-01-07T00:00:00Z' },
+        ...(process.env.MOCK_MODEL_LIMITS && {
+          seven_day_sonnet: { utilization: 91 },
+          limits: [{ kind: 'weekly_scoped', group: 'weekly', scope: { model: { display_name: 'Opus' } }, percent: 100 }],
+        }),
       } },
     } }) + '\n', () => process.exit(0));
   });

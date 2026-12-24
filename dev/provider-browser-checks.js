@@ -84,7 +84,13 @@ module.exports = async function providerChecks({ send, evaluate, click, typeIn, 
     assert.equal(blocks[1].result, '测试输出');
     assert.equal(blocks[2].text, '收到：' + text);
   };
-  await quota('claude', ['77%', '25%', '重置'], '25%');
+  const previousModel = await evaluate(state + '.modelId');
+  for (const [modelId, summary] of [['claude-opus-4-6', '0%'], ['sonnet', '9%'], ['haiku', '25%'], ['custom', '']]) {
+    await evaluate('window.__cw.useStore.setState({modelId:' + JSON.stringify(modelId) + '})');
+    await waitFor(find('[data-quota="claude"]') + '?.textContent === "额度' + summary + '"', modelId + ' 适用的最低剩余额度');
+  }
+  await quota('claude', ['77%', '25%', 'Opus', 'Sonnet', '重置']);
+  await evaluate('window.__cw.useStore.setState({modelId:' + JSON.stringify(previousModel) + '})');
   await create('codex');
   await quota('codex', ['5 小时', '87%', '7 天', '65%', '19.5', '重置'], '65%');
   await openSettings(find('header button[title="选择模型和思考强度"]'));

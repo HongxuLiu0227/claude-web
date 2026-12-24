@@ -10,8 +10,17 @@ const labels = {
 const list = value => Array.isArray(value) ? value : [];
 const name = value => typeof value === 'string' && /^[\p{L}\p{N} _+&.,()/-]{1,64}$/u.test(value) ? value.trim() : '';
 
-function meter(id, label, used, resetAt) {
+// 不同版本的模型周限额使用不同 ID。保留原标识供事件去重，另给出统一的适用范围。
+function meter(id, label, used, resetAt, model, period) {
   const row = { id, label };
+  if (id === 'seven_day_opus' || id === 'seven_day_sonnet') {
+    model = id.slice('seven_day_'.length);
+    period = 'weekly';
+  }
+  if (model) {
+    row.modelScope = model.toLowerCase();
+    row.period = period;
+  }
   if (Number.isFinite(used) && used >= 0 && used <= 100) row.remainingPercent = Number((100 - used).toFixed(2));
   if (Number.isFinite(resetAt) && resetAt > 0 && resetAt <= 8.64e15) row.resetAt = resetAt;
   return row;
@@ -20,8 +29,8 @@ function meter(id, label, used, resetAt) {
 // get_usage 只取套餐窗口；忽略消费估算、会话行为、用户资料等字段。
 function usageWindows(limits) {
   const windows = new Map();
-  function add(id, label, used, reset) {
-    const row = meter(id, label, used, typeof reset === 'string' ? Date.parse(reset) : NaN);
+  function add(id, label, used, reset, model, period) {
+    const row = meter(id, label, used, typeof reset === 'string' ? Date.parse(reset) : NaN, model, period);
     if (row.remainingPercent !== undefined) windows.set(id, row);
   }
   for (const [id, label] of Object.entries(labels)) {
@@ -30,16 +39,19 @@ function usageWindows(limits) {
   }
   for (const item of list(limits?.model_scoped)) {
     const model = name(item?.display_name);
-    if (model) add('model:' + model, model + ' · 7 天', item.utilization, item.resets_at);
+    if (model) add('model:' + model, model + ' · 7 天', item.utilization, item.resets_at, model, 'weekly');
   }
   // 较新 CLI 的 /usage 回复以 SDKUsageReport.limits 数组返回同类数据。
   for (const item of list(limits?.limits)) {
-    const scope = name(item?.scope?.model?.display_name) || name(item?.scope?.surface?.display_name);
+    const model = name(item?.scope?.model?.display_name);
+    const scope = model || name(item?.scope?.surface?.display_name);
     const kind = name(item?.kind);
     if (!kind) continue;
     const id = kind === 'session' ? 'five_hour' : kind === 'weekly_all' ? 'seven_day' : kind;
-    const period = Object.hasOwn(labels, id) ? labels[id] : item.group === 'weekly' ? '7 天' : kind;
-    add(scope ? id + ':' + scope : id, scope ? scope + ' · ' + period : period, item.percent, item.resets_at);
+    const weekly = item.group === 'weekly' || kind === 'weekly_scoped';
+    const period = Object.hasOwn(labels, id) ? labels[id] : weekly ? '7 天' : kind;
+    add(scope ? id + ':' + scope : id, scope ? scope + ' · ' + period : period, item.percent, item.resets_at,
+      model, weekly ? 'weekly' : kind);
   }
   const extra = limits?.extra_usage;
   if (extra?.is_enabled === true) add('overage', labels.overage, extra.utilization);

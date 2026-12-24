@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 interface QuotaWindow {
   id: string;
   label: string;
+  modelScope?: string;
   remainingPercent?: number;
   remainingCount?: number;
   totalCount?: number;
@@ -41,6 +42,10 @@ function remaining(row: QuotaWindow) {
   return '可用，未提供比例';
 }
 
+function claudeFamily(model: string) {
+  return model.trim().toLowerCase().match(/^(?:claude[- ])?(?:\d+(?:[.-]\d+)*[- ])?(opus|sonnet|haiku|fable)\b/)?.[1];
+}
+
 // 不能拿另一模型组的额度代表当前模型。无法确认分组时只显示入口。
 function applies(row: QuotaWindow, provider: Provider, model: string) {
   if (provider === 'antigravity') {
@@ -49,9 +54,11 @@ function applies(row: QuotaWindow, provider: Provider, model: string) {
     return false;
   }
   if (provider === 'codex') return row.id === 'primary' || row.id === 'secondary';
-  return row.id === 'five_hour' || row.id === 'seven_day'
-    || (row.id === 'seven_day_opus' && /opus/i.test(model))
-    || (row.id === 'seven_day_sonnet' && /sonnet/i.test(model));
+  if (row.modelScope) {
+    const family = claudeFamily(model);
+    return !!family && claudeFamily(row.modelScope) === family;
+  }
+  return row.id === 'five_hour' || row.id === 'seven_day';
 }
 
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
@@ -146,7 +153,8 @@ export function QuotaButton({ provider }: { provider: Provider }) {
     return () => clearTimeout(timer);
   }, [nextReset, load]);
 
-  const current = rows.filter(w => applies(w, provider, model));
+  const unknownGroup = provider === 'claude' && rows.some(w => w.modelScope) && !claudeFamily(model);
+  const current = unknownGroup ? [] : rows.filter(w => applies(w, provider, model));
   const blocked = current.find(w => w.status === 'rejected');
   const lowest = current.filter(w => w.remainingPercent != null).sort((a, b) => a.remainingPercent! - b.remainingPercent!)[0];
   const selected = failed ? undefined : blocked || lowest;
@@ -169,7 +177,8 @@ export function QuotaButton({ provider }: { provider: Provider }) {
             <ProviderIcon provider={provider} className="size-5" />{providerLabel[provider]} 剩余额度
           </DialogTitle>
           <DialogDescription className="text-xs text-left">
-            {caption ? '顶栏显示' + caption + '的剩余情况。' : '按账号可用的额度周期显示。'}
+            {unknownGroup ? '暂时无法确定当前模型组，请查看各组明细。'
+              : caption ? '顶栏显示' + caption + '的剩余情况。' : '按账号可用的额度周期显示。'}
             时间按当前设备时区显示。
           </DialogDescription>
         </DialogHeader>

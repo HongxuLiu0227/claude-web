@@ -37,6 +37,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       CODEX_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
       AGY_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
       MOCK_NO_IMAGES: '1',
+      MOCK_MODEL_LIMITS: '1',
       HOME: TMP, USERPROFILE: TMP,
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
