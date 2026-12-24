@@ -31,7 +31,7 @@ git --version
 在准备存放 Claude Web 的文件夹里打开终端，下载仓库并进入项目目录。已经下载或解压过源码的用户可以跳过这两行。
 
 ```bash
-git clone https://github.com/Vereimiou/claude-web.git
+git clone https://github.com/HongxuLiu0227/claude-web.git
 cd claude-web
 ```
 
