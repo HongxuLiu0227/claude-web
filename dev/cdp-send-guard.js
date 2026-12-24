@@ -161,8 +161,12 @@ const check = (name, ok, detail = '') => {
 
     /* 新建对话（公共准备） */
     const newChat = async () => {
-      await click(`[...document.querySelectorAll('button')].find(x => x.title === '新建对话')`);
-      await sleep(400);
+      const previous = await evaluate('window.__cw.useStore.getState().chatId');
+      const create = `document.querySelector('aside button[title="新建对话"]')`;
+      await waitFor(create + '?.offsetWidth > 0 && !document.querySelector("[role=dialog]")', '桌面侧栏可用');
+      await click(create);
+      await waitFor(`!!document.querySelector('input[placeholder="/path/to/project"]')
+        && !document.querySelector('[role=dialog]').getAnimations().length`, '工作目录输入框可用');
       await evaluate(`(() => {
         const input = [...document.querySelectorAll('input')].find(x => x.placeholder === '/path/to/project');
         const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
@@ -171,7 +175,8 @@ const check = (name, ok, detail = '') => {
         return 'ok';
       })()`);
       await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
-      await sleep(400);
+      await waitFor(`window.__cw.useStore.getState().chatId !== ${JSON.stringify(previous)}
+        && !document.querySelector('[role=dialog]')`, '新对话已就绪');
     };
 
     /* ================= T5：等待连接期间切换会话 → 不投送、原文存回原会话草稿、不污染当前会话 ================= */

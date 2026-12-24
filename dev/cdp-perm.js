@@ -173,24 +173,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${isNewProc ? '✅' : '❌'} 第二条在新进程运行（配置变更触发重启）`);
     console.log(`${hasPlan ? '✅' : '❌'} 新进程实际 argv 含 --permission-mode plan`, argv2.join(' '));
 
-    /* 浏览器写满时，设置默认 plan 仍须覆盖已有的全自动默认值。 */
-    await evaluate(`localStorage.setItem('cw.settings', JSON.stringify({ defPerm: 'bypassPermissions' }));
-      const write = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (key === 'cw.settings') throw new DOMException('存储已满', 'QuotaExceededError');
-        return write.call(this, key, value);
-      }; true`);
-    await click(`[...document.querySelectorAll('button')].find(x => x.title.startsWith('设置（'))`);
-    await sleep(300);
-    await click(`document.querySelector('[role="dialog"] [role="combobox"]')`);
-    await sleep(200);
-    await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes('只读规划'))`);
-    await waitForJs(`document.querySelector('[role="dialog"] [role="combobox"]').textContent.includes('只读规划') && !document.querySelector('[role="listbox"]')`, '默认权限选择完成');
-    await click(`[...document.querySelectorAll('[role="dialog"] button')].find(x => x.textContent.trim() === '保存')`);
-    await waitForJs(`window.__cw.useStore.getState().settings.defPerm === 'plan' && !document.querySelector('[role="dialog"]')`, '设置保存并关闭弹窗');
-    assert(await evaluate(`window.__cw.useStore.getState().hint.text.includes('仅在当前页面生效')
-      && JSON.parse(localStorage.getItem('cw.settings')).defPerm === 'bypassPermissions'`));
-    await evaluate('Storage.prototype.setItem = write; true');
+    const saveDefault = async (mode, label) => {
+      await click(`[...document.querySelectorAll('button')].find(x => x.title.startsWith('设置（'))`);
+      await sleep(300);
+      await click(`document.querySelector('[role="dialog"] [role="combobox"]')`);
+      await sleep(200);
+      await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes('${label}'))`);
+      await waitForJs(`document.querySelector('[role="dialog"] [role="combobox"]').textContent.includes('${label}') && !document.querySelector('[role="listbox"]')`, '默认权限选择完成');
+      await click(`[...document.querySelectorAll('[role="dialog"] button')].find(x => x.textContent.trim() === '保存')`);
+      await waitForJs(`window.__cw.useStore.getState().settings.defPerm === '${mode}' && !document.querySelector('[role="dialog"]')`, '设置保存并关闭弹窗');
+    };
+    await saveDefault('plan', '只读规划');
     await click(`document.querySelector('header [role="combobox"]')`);
     await sleep(200);
     await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.trim() === '全自动')`);
@@ -235,6 +228,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${resetToDefault ? '✅' : '❌'} 新对话采用设置中的 plan，不继承上一会话的全自动`);
     console.log(`${emptyStatePreserved ? '✅' : '❌'} 空会话首帧 permissionMode=null，页面仍为只读规划`);
     console.log(`${defaultApplied ? '✅' : '❌'} 新对话首条恰好执行一次，实际 argv 含 --permission-mode plan`, defaultArgv.join(' '));
+    // 欢迎页写入失败后仍沿用内存设置，不能让磁盘上的旧默认值扩大权限。
+    const beforeReload = await evaluate("localStorage.removeItem('cw.current'); performance.timeOrigin");
+    await send('Page.navigate', { url: `${base}/?token=${TOKEN}` });
+    await waitForJs(() => evaluate(`performance.timeOrigin !== ${beforeReload} && !!window.__cw?.useStore.getState().boot`).catch(() => false), '返回欢迎页');
+    assert.equal(await evaluate('window.__cw.useStore.getState().chatId'), '');
+    await evaluate(`localStorage.setItem('cw.settings', JSON.stringify({ defPerm: 'bypassPermissions' }));
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'cw.settings') throw new DOMException('存储已满', 'QuotaExceededError');
+        return write.call(this, key, value);
+      }; true`);
+    await saveDefault('manual', '人工审批');
+    assert(await evaluate(`window.__cw.useStore.getState().hint.text.includes('仅在当前页面生效')
+      && JSON.parse(localStorage.getItem('cw.settings')).defPerm === 'bypassPermissions'`));
+    await evaluate('Storage.prototype.setItem = write; true');
+    await click(`document.querySelector('aside button[title="新建对话"]')`);
+    await waitForJs(`document.querySelector('[role="dialog"]')?.getAnimations().length === 0`, '新会话窗口');
+    await typeIn('input[placeholder="/path/to/project"]', roots[1]);
+    await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
+    await waitForJs(`window.__cw.useStore.getState().chatId && !document.querySelector('[role="dialog"]')`, '新会话已创建');
+    await evaluate("window.__cw.send('CDP-PERM 存储写满')");
+    await waitForJs("window.__cw.useStore.getState().cost > 0", '人工审批模式下的第一条回复');
+    const manualLog = fs.readFileSync(MOCK_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+    const first = manualLog.find(r => r.event === 'msg' && r.text === 'CDP-PERM 存储写满');
+    const args = manualLog.find(r => r.event === 'start' && r.pid === first.pid).argv;
+    assert.equal(args[args.indexOf('--permission-mode') + 1], 'manual');
+    console.log('✅ 欢迎页存储写满时明确提示，首条消息以人工审批启动');
     assert.equal(remote.exitCode, null, '远程模式测试服务启动失败');
     await require('./approval-browser-checks')({
       url: `${remoteBase}/?token=${TOKEN}`,
