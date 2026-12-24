@@ -137,7 +137,6 @@ function getChat(id, cwd) {
       restartGen: 0,        // 重启代际：取消/取代旧重启的令牌
       restartKillTimer: null,
       restartFailTimer: null,
-      expectExit: false,    // 用户主动停止/空闲回收导致的退出，不报错误
       startedAt: 0,
     };
     chats.set(id, c);
@@ -154,7 +153,7 @@ function broadcastState(chat) {
     sessionId: chat.sessionId,
     cwd: chat.cwd,
     cost: chat.cost,
-    procAlive: !!(chat.proc && !chat.proc._retired),
+    procAlive: !!(chat.proc && (!chat.proc._retired || chat.terminating)),
     approvals: chat.proc?.approvals?.snapshot() ?? [],
     // 只有活进程才有实际运行权限；空会话不能用服务端占位值覆盖浏览器的默认选择。
     permissionMode: chat.proc && chat.spawnedConfig ? chat.spawnedConfig.permissionMode : null,
@@ -392,7 +391,6 @@ function spawnChat(chat) {
     effort: chat.effort,
     extraArgs: chat.extraArgs,
   };
-  chat.expectExit = false;
   chat.startedAt = Date.now();
 
   const fail = (err) => {
@@ -415,7 +413,7 @@ function spawnChat(chat) {
     return false;
   };
   proc.approvals = createApprovals({
-    canPrompt: () => chat.proc === proc && !proc._retired && !chat.stopTimer && !chat.expectExit
+    canPrompt: () => chat.proc === proc && !proc._retired && !chat.stopTimer
       && chat.status === 'running' && chat.spawnedConfig?.permissionMode === 'manual',
     write,
     changed: () => {
@@ -480,7 +478,7 @@ function spawnChat(chat) {
     if (proc._retired) return; // restart 路径由 restartChat 的 done() 接管
     if (chat.proc !== proc) return;
     const wasActive = chat.status === 'running' || chat.status === 'starting';
-    const failed = (code !== 0 || (wasActive && proc.agent)) && !chat.expectExit;
+    const failed = code !== 0 || (wasActive && !!proc.agent);
     closeAgent(chat, proc, failed ? name + ' 进程意外退出，本次消息未完成。' : undefined);
     chat.proc = null;
     chat.ready = false;
@@ -670,10 +668,19 @@ function flushPending(chat) {
   for (const q of queued) writeUserMessage(chat, q);
 }
 
+async function forceStop(chat) {
+  const exited = await terminateChat(chat);
+  if (exited) {
+    sseSend(chat, 'notice', { text: '已强制结束本轮（下次发消息自动恢复会话）' });
+  } else {
+    sseSend(chat, 'error', { text: '尚未确认 CLI 进程退出，操作可能仍在运行。退出前无法发送新消息。' });
+  }
+}
+
 /** 停止：重启等待中 → 取消 respawn（旧进程清理继续）；旧进程退役中 → 无可中断；
  * 否则走 control_request interrupt，2.5s 内没结果再杀进程 */
 function stopChat(chat) {
-  if (chat.terminating) return;
+  if (chat.terminating || chat.stopTimer) return;
   if (chat.restarting) {
     cancelRestart(chat);
     const dropped = chat.pending.length;
@@ -691,9 +698,9 @@ function stopChat(chat) {
   }
   clearIdleTimer(chat);
   if (chat.proc.agent) {
-    if (chat.status !== 'running' || chat.stopTimer) return;
+    if (chat.status !== 'running') return;
     if (!chat.proc.agent.interrupt()) {
-      void terminateChat(chat);
+      void forceStop(chat);
       return;
     }
   } else {
@@ -707,14 +714,12 @@ function stopChat(chat) {
   }
   sseSend(chat, 'notice', { text: '已发送中断请求…' });
 
-  if (chat.stopTimer) clearTimeout(chat.stopTimer);
+  const proc = chat.proc;
   chat.stopTimer = setTimeout(() => {
     chat.stopTimer = null;
-    if (chat.proc) {
+    if (chat.proc === proc && !proc._retired) {
       log('force kill', chat.id);
-      chat.expectExit = true; // 用户主动强杀，退出不报错误
-      try { chat.proc.kill(); } catch { /* ignore */ }
-      sseSend(chat, 'notice', { text: '已强制结束本轮（下次发消息自动恢复会话）' });
+      void forceStop(chat);
     }
   }, 2500);
 }

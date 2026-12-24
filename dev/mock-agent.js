@@ -79,6 +79,12 @@ function prompt(id, input) {
     notify('item/completed', { item: { id: 'thought', type: 'reasoning', summary: ['测试摘要'] } });
     notify('item/started', { item: dirs ? { ...item, cwd } : item });
   }
+  if (!acp && text.startsWith('忽略中断')) {
+    if (text.endsWith('SIGTERM')) process.on('SIGTERM', () => {});
+    // 即使输入流关闭也继续运行，模拟无响应的客户端。测试异常时自行回收。
+    setTimeout(() => process.exit(1), 15000);
+    return;
+  }
   if (text === '等待审批' || text === '等待停止' || dirs) {
     send(acp ? {
       id: 'permission', method: 'session/request_permission',
@@ -159,6 +165,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'turn/interrupt':
       if (p.turnId !== turnId) throw new Error('wrong turn');
       respond(id, {});
+      if (text.startsWith('忽略中断')) return;
       return finish('停止', true);
     case 'session/cancel': return finish('停止', true);
     default: throw new Error('unexpected method ' + method);

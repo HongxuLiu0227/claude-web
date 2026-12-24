@@ -55,7 +55,7 @@ async function start(t) {
     ws.onmessage = e => frames.push(JSON.parse(e.data));
     await once(ws, 'open');
     const wait = async predicate => {
-      for (let i = 0; i < 200; i++) {
+      for (let i = 0; i < 320; i++) {
         const match = frames.find(predicate);
         if (match) return match;
         await delay(25);
@@ -217,6 +217,34 @@ test('两个 CLI 共享网页协议，原生 ID 相同时也各自管理历史�
   await api('session?id=' + records[0].id, undefined, 404);
   assert.equal((await api('sessions')).sessions[0].id, records[1].id);
   await api('session/delete', records[1]);
+});
+
+test('中断超时等待真实退出，期间拒绝并发，退出后恢复原 Codex 会话', { timeout: 30000 }, async t => {
+  const { api, cwd, stream, log } = await start(t);
+  const chatId = 'n:force-stop';
+  const live = await stream(chatId);
+  const post = (text, code) => api('chat', { chatId, provider: 'codex', cwd, text }, code);
+  for (const text of ['忽略中断', '忽略中断和SIGTERM']) {
+    live.frames.length = 0;
+    await post(text);
+    await live.wait(m => m.d?.type === 'assistant');
+    const starts = () => log().filter(r => r.method === 'thread/start' || r.method === 'thread/resume');
+    const before = starts();
+    const pid = before.at(-1).pid;
+    await api('stop', { chatId });
+    await delay(text.endsWith('SIGTERM') && process.platform !== 'win32' ? 3100 : 400);
+    await post('不能并发', 409);
+    assert.equal(starts().length, before.length);
+    const done = await live.wait(m => m.k === 'notice' && m.text.includes('已强制结束'));
+    const exit = live.frames.find(m => m.k === 'exit');
+    assert.ok(exit && live.frames.indexOf(exit) < live.frames.indexOf(done));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    if (text.endsWith('SIGTERM') && process.platform !== 'win32') assert.equal(exit.signal, 'SIGKILL');
+    await post('继续');
+    await live.wait(m => m.d?.type === 'result');
+    assert.equal(starts().at(-1).params.threadId, 'same-id');
+  }
+  await api('close', { chatId });
 });
 
 test('查询额度只读、并发复用、按 CLI 区分，不传递账号原文', async t => {

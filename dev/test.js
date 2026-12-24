@@ -270,29 +270,36 @@ async function main() {
   /* 模拟始终未收到 exit 的清理超时，真实进程无法稳定制造这个时序。 */
   {
     const timers = [];
+    const frames = [];
     const fromServer = require('node:module').createRequire(path.join(ROOT, 'server/claude.js'));
     const ctx = {
       module: { exports: {} }, process, console,
       require: (name) => {
         if (name === './config') return { argv: { claude: 'mock' } };
-        if (name === './channel') return { sseSend() {}, broadcastSessionsChanged() {} };
+        if (name === './channel') return { sseSend(_, k, data) { frames.push({ k, ...data }); }, broadcastSessionsChanged() {} };
         return fromServer(name);
       },
       setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; },
       clearTimeout(timer) { timer.cancelled = true; },
     };
     vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'server/claude.js'), 'utf8'), ctx);
-    const { getChat, submitMessage, terminateChat } = ctx.module.exports;
+    const { getChat, submitMessage, stopChat } = ctx.module.exports;
     const chat = getChat('s:delayed-exit', ROOT);
     const signals = [];
     const child = new (require('node:events').EventEmitter)();
     child.kill = (signal = 'SIGTERM') => signals.push(signal);
     child.stdin = { end() {} };
+    child.agent = { interrupt: () => true, close() {} };
     chat.proc = child;
-    const cleanup = terminateChat(chat);
+    chat.status = 'running';
+    stopChat(chat);
+    timers.shift().fn();
+    const cleanup = chat.terminating;
     for (const timer of timers.sort((a, b) => a.ms - b.ms)) if (!timer.cancelled) timer.fn();
     check('清理超时保留跟踪，拒绝再发', !(await cleanup) && chat.proc === child
       && signals.join(',') === 'SIGTERM,SIGKILL' && !submitMessage(chat, { text: '拒绝' }).ok);
+    check('未确认退出时显示错误，不提前通知成功', frames.some(f => f.k === 'error' && f.text.includes('尚未确认'))
+      && frames.some(f => f.status === 'error' && f.procAlive) && !frames.some(f => f.text?.includes('已强制结束')));
     child.emit('exit', null, 'SIGKILL');
     check('迟到的退出通知解除清理锁', !chat.proc && !chat.terminating && chat.status === 'idle');
   }
