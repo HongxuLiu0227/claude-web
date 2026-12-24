@@ -8,6 +8,7 @@ const { StringDecoder } = require('string_decoder');
 const { IDLE_TIMEOUT_MIN, PERMISSION_MODES, REMOTE_CAP, ALLOW_REMOTE_BYPASS } = require('./config');
 const { sseSend, broadcastSessionsChanged } = require('./channel');
 const { createApprovals } = require('./approvals');
+const { shutdownHelpers } = require('./cli-helpers');
 
 const { providers, buildEnv, command } = require('./providers');
 const { createAgent } = require('./agent');
@@ -745,7 +746,8 @@ function scheduleIdleReap(chat) {
 
 /** 终止所有 chat 的子进程，返回等待全部清理完成（或各自到达上限）的 Promise */
 function shutdownAll() {
-  return Promise.allSettled([...chats.values()].map((chat) => terminateChat(chat)));
+  const tasks = Array.from(chats.values(), chat => terminateChat(chat));
+  return Promise.allSettled([shutdownHelpers(), ...tasks]);
 }
 
 module.exports = {

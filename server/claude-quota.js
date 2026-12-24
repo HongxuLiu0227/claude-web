@@ -1,8 +1,5 @@
 'use strict';
-const { execFile } = require('node:child_process');
-const fs = require('node:fs/promises');
-const os = require('node:os');
-const path = require('node:path');
+const { execHelper, inTempDir } = require('./cli-helpers');
 const { buildEnv, command } = require('./providers');
 
 const labels = {
@@ -74,15 +71,10 @@ async function readClaudeQuota(signal) {
     '-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--safe-mode', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', 'user',
   ]);
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-claude-usage-'));
   try {
     const env = { ...buildEnv(), DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
-    const stdout = await new Promise((resolve, reject) => {
-      const child = execFile(cmd, args, { cwd, env, windowsHide: true, signal, timeout: 15000, killSignal: 'SIGKILL' },
-        (err, out) => err ? reject(err) : resolve(out));
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(JSON.stringify(request) + '\n');
-    });
+    const stdout = await inTempDir('cw-claude-usage-', cwd =>
+      execHelper(cmd, args, { cwd, env, signal, timeout: 15000 }, JSON.stringify(request) + '\n'));
     signal?.throwIfAborted();
     for (const line of stdout.split('\n')) {
       let frame;
@@ -98,8 +90,6 @@ async function readClaudeQuota(signal) {
   } catch {
     // 不向网页透传 CLI 输出或错误详情。
     signal?.throwIfAborted();
-  } finally {
-    await fs.rmdir(cwd).catch(() => {});
   }
   throw new Error('暂时无法读取 Claude 额度，请检查 Claude Code 版本和登录状态。');
 }

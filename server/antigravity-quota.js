@@ -1,12 +1,7 @@
 'use strict';
-const { execFile } = require('node:child_process');
-const fs = require('node:fs/promises');
-const os = require('node:os');
-const path = require('node:path');
-const { promisify } = require('node:util');
+const { execHelper, inTempDir } = require('./cli-helpers');
 const { buildEnv, command } = require('./providers');
 
-const run = promisify(execFile);
 const list = value => Array.isArray(value) ? value : [];
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const name = value => typeof value === 'string' && /^[\p{L}\p{N} _+&.,()/-]{1,64}$/u.test(value) ? value.trim() : '';
@@ -42,20 +37,16 @@ function parseAntigravityQuota(data) {
 async function readAntigravityQuota(signal) {
   signal?.throwIfAborted();
   const { cmd, args } = command('antigravity', ['usage', '--json']);
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-agy-usage-'));
   try {
     // agy 1.5.22+ 提供独立子命令。旧版不回退到聊天提示词，避免误发消息。
-    const { stdout } = await run(cmd, args, {
-      cwd, env: buildEnv(), windowsHide: true, signal, timeout: 20000, killSignal: 'SIGKILL',
-    });
+    const stdout = await inTempDir('cw-agy-usage-', cwd =>
+      execHelper(cmd, args, { cwd, env: buildEnv(), signal, timeout: 20000 }));
     signal?.throwIfAborted();
     const data = parseAntigravityQuota(JSON.parse(stdout));
     if (data.windows.length) return data;
   } catch {
     // execFile 的错误可能包含完整 stderr 和账号信息。
     signal?.throwIfAborted();
-  } finally {
-    await fs.rmdir(cwd).catch(() => {});
   }
   throw new Error('暂时无法读取 Antigravity 额度，请确认已登录并使用 agy 1.5.22 或更高版本。API 密钥登录不支持此查询。');
 }

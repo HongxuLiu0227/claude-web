@@ -664,6 +664,7 @@ let shutdownStarted = false;
 function shutdown() {
   if (shutdownStarted) return;
   shutdownStarted = true;
+  server.close();
   if (tunnel) tunnel.stop();
   // 等待子进程清理完成（SIGTERM→SIGKILL 上限 2.6s/chat），兜底 5s 全局上限
   shutdownAll().then(() => process.exit(0));

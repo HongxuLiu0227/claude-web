@@ -2,10 +2,7 @@
 /* 用户明确选择后才通过 CLI 读取指定项目的终端会话。不扫描其他配置目录，
  * 不读取历史里的本地附件路径，不执行回放中的工具，也不向模型发送提示词。 */
 const path = require('node:path');
-const { spawn } = require('node:child_process');
-const { createInterface } = require('node:readline');
-const { buildEnv, command } = require('./providers');
-const { createRpc } = require('./rpc');
+const { withCliRpc } = require('./cli-probe');
 const { validNativeId, appendWebRecords, resolveTranscript } = require('./transcripts');
 const { broadcastSessionsChanged } = require('./channel');
 
@@ -56,13 +53,6 @@ function replay(cwd) {
 
 async function readNativeSessions({ provider, cwd, cursor, sessionId }, signal) {
   const acp = provider === 'antigravity';
-  const { cmd, args } = command(provider, [acp ? 'acp' : 'app-server']);
-  const proc = spawn(cmd, args, { cwd, env: buildEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-  const rpc = createRpc(acp, frame => {
-    if (!proc.stdin.writable) return false;
-    proc.stdin.write(JSON.stringify(frame) + '\n');
-    return true;
-  });
   const history = replay(cwd);
   const handler = {
     notify(method, p) {
@@ -74,18 +64,7 @@ async function readNativeSessions({ provider, cwd, cursor, sessionId }, signal) 
       return true;
     },
   };
-  const reader = createInterface({ input: proc.stdout });
-  reader.on('line', line => {
-    let frame;
-    try { frame = JSON.parse(line); } catch { return; }
-    rpc.receive(frame, handler);
-  });
-  proc.on('error', rpc.close);
-  proc.stdin.on('error', rpc.close);
-  proc.on('close', rpc.close);
-  signal.addEventListener('abort', rpc.close, { once: true });
-  try {
-    await rpc.initialize();
+  return withCliRpc(provider, signal, async rpc => {
     const page = await list(rpc, acp, cwd, cursor);
     if (!sessionId) return page;
     // 不信任浏览器提供的原生 ID，导入前再次核对目录和列表。
@@ -107,15 +86,7 @@ async function readNativeSessions({ provider, cwd, cursor, sessionId }, signal) 
     const recordKey = appendWebRecords(id, null, [{ type: 'ai-title', aiTitle: entry.title, cwd }, ...history.rows]);
     broadcastSessionsChanged();
     return { id, recordKey };
-  } finally {
-    signal.removeEventListener('abort', rpc.close);
-    rpc.close();
-    reader.close();
-    proc.stdin.end();
-    const force = setTimeout(() => proc.kill('SIGKILL'), 2000);
-    force.unref();
-    proc.once('close', () => clearTimeout(force));
-  }
+  }, { project: cwd, handler });
 }
 
 module.exports = { readNativeSessions };

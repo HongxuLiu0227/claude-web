@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execHelper } = require('./cli-helpers');
 const { argv, PERMISSION_MODES, REMOTE_CAP, ALLOW_REMOTE_BYPASS } = require('./config');
 
 const windows = process.platform === 'win32';
@@ -95,13 +95,13 @@ function command(provider, args) {
   return /\.(cjs|mjs|js)$/i.test(bin) ? { cmd: process.execPath, args: [bin, ...args] } : { cmd: bin, args };
 }
 
-function probeVersion(provider) {
+async function probeVersion(provider) {
   if (!providers[provider].bin) return null;
   const { cmd, args } = command(provider, ['--version']);
-  return new Promise(resolve => {
-    execFile(cmd, args, { windowsHide: true, env: buildEnv(), timeout: 10000, maxBuffer: 8192 },
-      (err, stdout) => resolve(err ? null : stdout.trim() || null));
-  });
+  try {
+    const stdout = await execHelper(cmd, args, { env: buildEnv(), timeout: 4000, maxBuffer: 8192 });
+    return stdout.trim() || null;
+  } catch { return null; }
 }
 
 let probes;

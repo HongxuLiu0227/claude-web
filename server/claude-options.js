@@ -1,8 +1,6 @@
 'use strict';
-const fs = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execHelper, inTempDir } = require('./cli-helpers');
 const { command } = require('./providers');
 
 const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -59,25 +57,17 @@ function initialize(cwd, signal) {
       env[key] = process.env[key];
     }
   }
-  return new Promise((resolve, reject) => {
-    const child = execFile(cmd, args, { cwd, env, windowsHide: true, signal, timeout: 7000, killSignal: 'SIGKILL' },
-      (err, stdout) => err ? reject(err) : resolve(stdout));
-    child.stdin?.on('error', () => {}); // 不支持这些参数的旧版本可能已退出。
-    child.stdin?.end(JSON.stringify(request) + '\n');
-  });
+  return execHelper(cmd, args, { cwd, env, signal, timeout: 7000 }, JSON.stringify(request) + '\n');
 }
 
 async function readClaudeOptions(signal) {
   signal?.throwIfAborted();
-  let cwd;
   try {
-    cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-claude-options-'));
-    return parseOptions(await initialize(cwd, signal)) || fallback();
+    const output = await inTempDir('cw-claude-options-', cwd => initialize(cwd, signal));
+    return parseOptions(output) || fallback();
   } catch {
     signal?.throwIfAborted();
     return fallback();
-  } finally {
-    if (cwd) await fs.rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
   }
 }
 
