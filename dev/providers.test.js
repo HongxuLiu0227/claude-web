@@ -244,6 +244,44 @@ test('两个 CLI 共享网页协议，原生 ID 相同时也各自管理历史�
   await api('session/delete', records[1]);
 });
 
+test('Antigravity 拒绝不支持的图片，回执、旁观页面、历史及 Markdown 都不会误报投递', async t => {
+  const { api, cwd, stream, log } = await start(t, { MOCK_NO_IMAGES: '1' });
+  const { deliveryEpoch } = await api('bootstrap');
+  const chatId = 'n:images';
+  const chat = { chatId, provider: 'antigravity', cwd };
+  const live = await stream(chatId);
+  const prompts = () => log().filter(row => row.method === 'session/prompt').length;
+  const images = [{ mediaType: 'image/png', data: 'YWJj' }];
+  async function rejected(requestId, model) {
+    const receipt = { requestId, deliveryEpoch, chatId };
+    live.frames.length = 0;
+    const before = prompts();
+    const result = await api('chat', { ...chat, ...receipt, images, text: '未投递', model }, 409);
+    assert.match(result.error, /不支持图片/);
+    assert.equal((await api('delivery', receipt)).status, 'rejected');
+    await live.wait(m => m.k === 'exit');
+    assert.equal(prompts(), before);
+    assert.ok(!live.frames.some(m => m.k === 'user-message'));
+  }
+  await api('chat', { ...chat, text: '已投递' });
+  await live.wait(m => m.d?.type === 'result');
+  const { id, recordKey } = (await api('sessions')).sessions[0];
+  const history = () => api('session?id=' + id);
+  const original = await history();
+  await rejected('reuse');
+  await rejected('initial');
+  await api('chat', { ...chat, text: '再次发送' });
+  await live.wait(m => m.d?.type === 'result');
+  await rejected('restart', 'mock-pro');
+  const items = (await history()).items;
+  assert.deepEqual(items.slice(0, 2), original.items);
+  assert.equal(items.length, 4);
+  assert.ok(!JSON.stringify(items).includes('未投递'));
+  const md = await api('session/export', { id, recordKey });
+  assert.equal(md.imageCount, 0);
+  assert.ok(!md.markdown.includes('未投递'));
+});
+
 test('中断超时等待真实退出，期间拒绝并发，退出后恢复原 Codex 会话', { timeout: 30000 }, async t => {
   const { api, cwd, stream, log } = await start(t);
   const chatId = 'n:force-stop';

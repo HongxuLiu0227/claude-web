@@ -244,6 +244,12 @@ function applyPendingConfig(chat) {
   if (req) applyConfig(chat, req);
 }
 
+function dropPending(chat) {
+  for (const req of chat.pending.splice(0)) {
+    req.confirm?.({ ok: false, reason: '启动已取消，图片未发送。' });
+  }
+}
+
 /** 重启 CLI 进程应用新配置。
  * 串行保证：restarting 期间 chat.proc 仍指向旧进程（新请求被准入层拒绝）、
  * 旧进程 exit 后才 respawn；SIGTERM 2s 不退则 SIGKILL，再 2s 仍不退则明确失败——
@@ -255,6 +261,7 @@ function restartChat(chat) {
   if (!old) {
     applyPendingConfig(chat);
     if (spawnChat(chat)) flushPending(chat);
+    else dropPending(chat);
     return;
   }
 
@@ -275,6 +282,7 @@ function restartChat(chat) {
     if (!spawnNext || gen !== chat.restartGen) return; // 已取消/取代：只清理，不 respawn
     applyPendingConfig(chat);
     if (spawnChat(chat)) flushPending(chat);
+    else dropPending(chat);
   };
 
   old.once('exit', () => done(true));
@@ -292,7 +300,7 @@ function restartChat(chat) {
       chat.restartGen++;
       chat.restarting = false;
       const dropped = chat.pending.length;
-      chat.pending.length = 0;
+      dropPending(chat);
       chat.status = 'error';
       sseSend(chat, 'error', {
         text: '重启失败：旧 CLI 进程无法终止（已尝试 SIGKILL）。'
@@ -324,7 +332,7 @@ function terminateChat(chat, error) {
   cancelRestart(chat);
   clearIdleTimer(chat);
   if (chat.stopTimer) { clearTimeout(chat.stopTimer); chat.stopTimer = null; }
-  chat.pending.length = 0;
+  dropPending(chat);
   const p = chat.proc;
   if (!p) return Promise.resolve(true);
   p._retired = true;
@@ -496,7 +504,7 @@ function spawnChat(chat) {
       });
       if (chat.pending.length) {
         sseSend(chat, 'notice', { text: `${chat.pending.length} 条排队消息未执行` });
-        chat.pending.length = 0;
+        dropPending(chat);
       }
     }
     broadcastState(chat);
@@ -584,14 +592,19 @@ function writeUserMessage(chat, req) {
     log('send', chat.id, chat.provider, `imgs=${images.length}`, 'ready=' + chat.ready);
     chat.status = 'running';
     broadcastState(chat);
-    // 复用 RPC 进程时 send 会同步触发 message_start。其他页面必须先收到用户气泡。
-    const blocks = images.map(({ mediaType, data }) => ({ type: 'image', mediaType, data }));
-    if (text && text.trim()) blocks.push({ type: 'text', text });
-    sseSend(chat, 'user-message', { blocks }, pageId);
-    if (chat.proc.agent) void chat.proc.agent.send(req, payload.message);
-    if (chat.sessionId || chat.id.startsWith('s:')) broadcastSessionsChanged();
+    // RPC 进程在能力检查和落盘后、首条回复前通知其他页面。
+    const publish = () => {
+      req.confirm?.({ ok: true });
+      const blocks = images.map(({ mediaType, data }) => ({ type: 'image', mediaType, data }));
+      if (text && text.trim()) blocks.push({ type: 'text', text });
+      sseSend(chat, 'user-message', { blocks }, pageId);
+      if (chat.sessionId || chat.id.startsWith('s:')) broadcastSessionsChanged();
+    };
+    if (chat.proc.agent) void chat.proc.agent.send(req, payload.message, publish);
+    else publish();
     return true;
   } catch (err) {
+    req.confirm?.({ ok: false, reason: '图片写入失败。' });
     sseSend(chat, 'error', { text: '写入失败：' + err.message });
     return false;
   }
@@ -602,7 +615,7 @@ function writeUserMessage(chat, req) {
  * 规则：先检查可接受，接受后才更新共享状态；拒绝的请求不改动 chat 的任何配置。
  * 正在生成 / 正在重启 / 正在清理旧进程 → 一律明确拒绝（包括配置相同的请求）。
  * 被接受的发送绑定不可变的 cwd / 文本 / 权限 / 模型 / 额外参数（pending 里带快照）。
- * @returns {{ok: true} | {ok: false, reason: string}}
+ * @returns {{ok: true, admission?: Promise} | {ok: false, reason: string}}
  */
 function submitMessage(chat, req) {
   const sessionId = chat.id.startsWith('s:') ? chat.id.slice(2) : (chat.sessionId || req.sessionId);
@@ -645,6 +658,13 @@ function submitMessage(chat, req) {
   applyConfig(chat, req);
   if (req.cwd && !chat.proc) chat.cwd = req.cwd;
 
+  // ACP 初始化才知道能否接收图片。准入锁仍同步取得，HTTP 回执等到检查完成。
+  const accepted = { ok: true };
+  if (req.provider === 'antigravity' && req.images?.length) {
+    accepted.admission = new Promise(resolve => {
+      req.confirm = result => { delete req.confirm; resolve(result); };
+    });
+  }
   if (!chat.proc) {
     const p = spawnChat(chat);
     if (!p) return { ok: false, reason: providers[chat.provider].name + ' 进程启动失败' };
@@ -652,15 +672,15 @@ function submitMessage(chat, req) {
     // 所以这里必须立刻把消息写进 stdin（管道负责缓冲），不能等 init。
     chat.pending.push(req);
     flushPending(chat);
-    return { ok: true };
+    return accepted;
   }
   if (!configMatches(chat)) {
     chat.pending.push(req); // 触发重启的请求：唯一保留的排队项
     restartChat(chat);
-    return { ok: true };
+    return accepted;
   }
   writeUserMessage(chat, req);
-  return { ok: true };
+  return accepted;
 }
 
 function flushPending(chat) {
@@ -685,7 +705,7 @@ function stopChat(chat) {
   if (chat.restarting) {
     cancelRestart(chat);
     const dropped = chat.pending.length;
-    chat.pending.length = 0; // 排队消息不补发，由用户决定重发
+    dropPending(chat); // 排队消息不补发，由用户决定重发
     chat.status = 'idle';
     sseSend(chat, 'notice', { text: '已取消待执行的重启' + (dropped ? `，丢弃 ${dropped} 条排队消息` : '') });
     broadcastState(chat);

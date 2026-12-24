@@ -185,4 +185,16 @@ module.exports = async function providerChecks({ send, evaluate, click, typeIn, 
     await waitFor(idle + ' && !' + card, '拒绝命令');
   }
   console.log('✅ 桌面和手机重连后区分命令与会话目录，缺失时明确标为未提供');
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await waitFor('!!document.querySelector("aside")', '切回桌面');
+  await click(find('aside button[title="新建对话"]'));
+  await waitFor(find('[data-provider="antigravity"]') + '?.disabled === false && !' + dialog + '.getAnimations().length', '切换到 Antigravity');
+  await click(find('[data-provider="antigravity"]'));
+  await click(button('开始'));
+  await waitFor('!' + dialog + ' && ' + state + '.provider === "antigravity"', '进入无图片支持的对话');
+  await evaluate(`window.__cw.send('保留这条图文', [{ id: 'draft', mediaType: 'image/png', data: document.createElement('canvas').toDataURL().split(',')[1] }])`);
+  await waitFor(state + '.sendIssues.at(-1)?.reason.includes("不支持图片")', '图片能力不足提示');
+  assert.ok(await evaluate(`(s => s.drafts[s.chatId] === '保留这条图文' && s.draftImages[s.chatId]?.length === 1
+    && !s.messages.some(m => m.role === 'user'))(${state})`));
+  console.log('✅ 不支持图片时保留原图文草稿，移除未投递的用户气泡');
 };

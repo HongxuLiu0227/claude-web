@@ -73,10 +73,17 @@ function antigravity(ctx) {
   let previous;
   const kinds = new Map();
 
-  async function open({ cwd, model, effort, permissionMode }, resume) {
+  function validate({ images }) {
+    if (images?.length && !imagesSupported) {
+      throw Object.assign(new Error('当前 agy 版本不支持图片，请更新后重试'), { code: 'UNSUPPORTED_IMAGES' });
+    }
+  }
+
+  async function open({ cwd, model, effort, permissionMode }, resume, req) {
     const init = await rpc.initialize();
     const caps = init.agentCapabilities || {};
-    imagesSupported = caps.promptCapabilities?.image;
+    imagesSupported = caps.promptCapabilities?.image === true;
+    if (req) validate(req);
     // 旧版本只实现 load，回放阶段没有活动 turn，避免把旧消息再次追加到页面。
     const method = !resume ? 'session/new' : caps.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
     const session = await rpc.call(method, { cwd, mcpServers: [], ...(resume && { sessionId: resume }) });
@@ -91,7 +98,7 @@ function antigravity(ctx) {
   }
 
   async function prompt({ text, images }) {
-    if (images.length && !imagesSupported) throw new Error('当前 agy 版本不支持图片，请更新后重试');
+    validate({ images });
     previous = null;
     kinds.clear();
     const prompt = images.map(img => ({ type: 'image', mimeType: img.mediaType, data: img.data }));
@@ -167,7 +174,7 @@ function antigravity(ctx) {
     return rpc.notify('session/cancel', { sessionId });
   }
 
-  return { open, prompt, notify, request, interrupt };
+  return { open, validate, prompt, notify, request, interrupt };
 }
 
 module.exports = { antigravity };

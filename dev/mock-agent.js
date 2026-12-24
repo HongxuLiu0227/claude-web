@@ -112,7 +112,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (acp && frame.jsonrpc !== '2.0') throw new Error('expected ACP v1');
   switch (method) {
     case 'initialize': return respond(id, acp ? {
-      protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {} } },
+      protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: process.env.MOCK_NO_IMAGES !== '1' }, sessionCapabilities: { resume: {} } },
     } : { userAgent: 'codex' });
     case 'initialized': return;
     case 'thread/list': return respond(id, { data: [

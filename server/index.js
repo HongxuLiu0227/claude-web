@@ -428,7 +428,7 @@ app.post('/api/delivery', (req, res) => {
 
 /* --- 发送消息 ---
  * 准入原则：先构造本次请求并检查是否可接受，通过前不更新 chat 的权限/模型/额外参数。 */
-app.post('/api/chat', (req, res) => {
+app.post('/api/chat', async (req, res) => {
   const body = req.body || {};
   const chatId = body.chatId;
   if (typeof chatId !== 'string' || !chatId) return res.status(400).json({ error: 'missing chatId' });
@@ -502,7 +502,8 @@ app.post('/api/chat', (req, res) => {
 
   // submitMessage 同步执行，若意外抛错，不能把已经可能写入 stdin 的请求当作未发送。
   if (receipt) receipt.status = 'unknown';
-  const r = submitMessage(chat, msg);
+  const submitted = submitMessage(chat, msg);
+  const r = submitted.admission ? await submitted.admission : submitted;
   if (r && r.ok === false) {
     if (receipt) receipt.status = 'rejected';
     audit('chat-rejected', { ip: clientIp(req), chatId, reason: r.reason });
