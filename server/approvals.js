@@ -20,11 +20,23 @@ function createApprovals({ canPrompt, write, changed }) {
     });
   }
 
+  // 协议层只保留本次操作的回调。浏览器拿不到 RPC 编号，也不能选择永久授权。
+  function requestOnce(requestId, details, respond) {
+    if (pending.has(requestId)) return;
+    if (!canPrompt()) return respond(false);
+    pending.set(requestId, { item: { id: randomUUID(), ...details }, respond });
+    changed();
+  }
+
+  function cancel(requestId) {
+    if (pending.delete(requestId)) changed();
+  }
+
   function handle(event) {
     const { request_id: requestId, request } = event;
     if (typeof requestId !== 'string' || !requestId) return;
     if (event.type === 'control_cancel_request') {
-      if (pending.delete(requestId)) changed();
+      cancel(requestId);
       return;
     }
     if (pending.has(requestId)) return;
@@ -45,36 +57,40 @@ function createApprovals({ canPrompt, write, changed }) {
       reply(requestId, { behavior: 'deny', message: '请在聊天中直接向用户提问并等待下一条消息。' });
       return;
     }
-    pending.set(requestId, {
-      id: randomUUID(), toolName, input,
+    requestOnce(requestId, {
+      toolName, input,
       ...(typeof toolUseId === 'string' && { toolUseId }),
       ...(typeof description === 'string' && { description }),
-    });
-    changed();
+    }, allow => reply(requestId, allow
+      ? { behavior: 'allow', updatedInput: input }
+      : { behavior: 'deny', message: '用户拒绝了本次操作。' }));
   }
 
   function decide(id, decision) {
     if (!canPrompt()) return null;
-    for (const [requestId, item] of pending) {
+    for (const [requestId, { item, respond }] of pending) {
       if (item.id !== id) continue;
       // 在写入前同步消费，两个设备同时操作也只写一次。失败时绝不自动重试。
       pending.delete(requestId);
-      const ok = reply(requestId, decision === 'allow'
-        ? { behavior: 'allow', updatedInput: item.input }
-        : { behavior: 'deny', message: '用户拒绝了本次操作。' });
+      const ok = respond(decision === 'allow');
       changed();
       return { ok, toolName: item.toolName };
     }
     return null;
   }
 
-  function clear() {
+  function clear(reject = false) {
     if (!pending.size) return;
+    if (reject) for (const { respond } of pending.values()) respond(false);
     pending.clear();
     changed();
   }
 
-  return { handle, decide, clear, snapshot: () => [...pending.values()], get size() { return pending.size; } };
+  return {
+    handle, requestOnce, cancel, decide, clear,
+    snapshot: () => [...pending.values()].map(p => p.item),
+    get size() { return pending.size; },
+  };
 }
 
 module.exports = { createApprovals, validDecision };

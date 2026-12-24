@@ -30,7 +30,7 @@ function installNetwork() {
 }
 
 module.exports = async function retryChecks({
-  evaluate, waitFor, check, click, newChat, openHistory, draftValue, mockMsgs, appendHistory, send_,
+  evaluate, waitFor, check, click, newChat, openHistory, draftValue, mockMsgs, mockMode, appendHistory, send_,
 }) {
   const retry = `document.querySelector('button[title="重新发送"]')`;
   const verify = `document.querySelector('button[title="检查发送状态"]')`;
@@ -116,7 +116,7 @@ module.exports = async function retryChecks({
   await waitFor(enabled(retry), 'T13 正式会话能找回原失败项');
   check('T13 新对话从历史重开后保留失败图文', await evaluate(`
     document.querySelector('main').innerText.includes('T13-最初图文') &&
-    document.querySelector('main img')?.src.endsWith(window.__retry.oldImage.data)`));
+    document.querySelector('main img[alt="图片 1"]')?.src.endsWith(window.__retry.oldImage.data)`));
 
   /* T14：服务已换代，不能根据空回执推断旧请求可重发。 */
   await newChat();
@@ -131,25 +131,33 @@ module.exports = async function retryChecks({
   check('T14 移除提示后没有假冒已送达的气泡', await evaluate(`!window.__cw.useStore.getState().messages.length`));
 
   /* T15：使用中登录过期；重新登录后保留图文和手动重试，窄屏操作按钮可见。 */
-  await newChat();
-  await send_('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
-  await evaluate(`window.__retry.fault = 'login'; window.__cw.send('T15-登录后重试', [window.__retry.oldImage])`);
-  await waitFor("!!document.querySelector('input[type=password]')", 'T15 登录提示');
-  await evaluate(`(() => {
-    window.__retry.fault = '';
-    const input = document.querySelector('input[type=password]');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'retry-fixture');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`);
-  await click(`[...document.querySelectorAll('[role=dialog] button')].find(b => b.textContent.trim() === '登录')`);
-  await waitFor(`!document.querySelector('[role=dialog]') && ${enabled(retry)}`, 'T15 登录后可重试');
-  check('T15 重新登录不自动发出，原图文保留，手机上可点击', sendCount('T15-登录后重试') === 0
-    && (await draftValue()) === 'T15-登录后重试' && await evaluate(`(() => {
-      const b = ${retry}, r = b.getBoundingClientRect();
-      return document.querySelector('img[alt="待发送图片"]')?.src.endsWith(window.__retry.oldImage.data)
-        && r.width > 0 && r.height >= 44 && r.right <= 375 && b.contains(document.elementFromPoint(r.left + 10, r.top + 20));
-    })()`));
-  await click(retry);
-  await waitFor(completed, 'T15 重新登录后恢复回复');
-  check('T15 重新登录后点击重试只发送一次', sendCount('T15-登录后重试') === 1 && await evaluate(`!${retry}`));
+  for (const mode of ['plan', 'manual']) {
+    await send_('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await newChat();
+    await send_('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
+    const text = 'T15-登录后重试-' + mode;
+    await evaluate(`window.__cw.useStore.setState({ mode: '${mode}', modeUserSet: true });
+      window.__retry.fault = 'login'; window.__cw.send('${text}', [window.__retry.oldImage])`);
+    await waitFor("!!document.querySelector('input[type=password]')", 'T15 登录提示');
+    await evaluate(`(() => {
+      window.__retry.fault = '';
+      const input = document.querySelector('input[type=password]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'retry-fixture');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await click(`[...document.querySelectorAll('[role=dialog] button')].find(b => b.textContent.trim() === '登录')`);
+    await waitFor(`!document.querySelector('[role=dialog]') && ${enabled(retry)}`, 'T15 登录后可重试');
+    check('T15 重新登录不自动发出，原图文保留，手机上可点击', sendCount(text) === 0
+      && (await draftValue()) === text && await evaluate(`(() => {
+        const b = ${retry}, r = b.getBoundingClientRect();
+        return document.querySelector('img[alt="待发送图片"]')?.src.endsWith(window.__retry.oldImage.data)
+          && r.width > 0 && r.height >= 44 && r.right <= 375 && b.contains(document.elementFromPoint(r.left + 10, r.top + 20));
+      })()`));
+    await click(retry);
+    await waitFor(completed, 'T15 重新登录后恢复回复');
+    check('T15 重新登录后点击重试只发送一次', sendCount(text) === 1 && await evaluate(`!${retry}`));
+    const modes = await evaluate(`window.__retry.posts.filter(p => p.text === '${text}').map(p => p.permissionMode)`);
+    check('T15 登录前后与进程启动参数均保留 ' + mode,
+      modes.join() === mode + ',' + mode && mockMode(text) === mode && await evaluate('window.__cw.useStore.getState().modeUserSet'));
+  }
 };

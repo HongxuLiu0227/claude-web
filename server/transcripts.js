@@ -14,6 +14,26 @@ const TITLES_DIR = DATA_DIR || path.join(PROJECTS_DIR, '.claude-web');
 const TITLES_FILE = path.join(TITLES_DIR, 'titles.json');
 let titlesCache = { mtimeMs: -1, map: Object.create(null) };
 
+// Claude 保留原 ID 和目录。其他 CLI 的原生 ID 只在各自命名空间内有效，
+// 冒号不写入文件名；只将网页中的对话记录在应用目录，不改动 CLI 自己的历史。
+const webDirs = {
+  codex: path.join(TITLES_DIR, 'sessions', 'codex'),
+  antigravity: path.join(TITLES_DIR, 'sessions', 'antigravity'),
+};
+function validNativeId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id);
+}
+
+function sessionProvider(id) {
+  if (typeof id !== 'string') return null;
+  const match = /^(?:(codex|antigravity):)?[A-Za-z0-9_-]+$/.exec(id);
+  return match && (match[1] || 'claude');
+}
+
+function nativeId(id) {
+  return id.slice(id.indexOf(':') + 1);
+}
+
 function loadCustomTitles() {
   let st;
   try { st = fs.statSync(TITLES_FILE); } catch {
@@ -26,7 +46,7 @@ function loadCustomTitles() {
     const parsed = JSON.parse(fs.readFileSync(TITLES_FILE, 'utf8'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       for (const [k, v] of Object.entries(parsed)) {
-        if (/^[A-Za-z0-9_-]+$/.test(k) && typeof v === 'string' && v.trim()) {
+        if (sessionProvider(k) && typeof v === 'string' && v.trim()) {
           map[k] = v.trim();
         }
       }
@@ -191,26 +211,37 @@ function parseTranscriptMeta(file, st) {
   return meta;
 }
 
+function transcriptDirs(provider) {
+  if (provider !== 'claude') {
+    const dir = webDirs[provider];
+    try { return fs.lstatSync(dir).isDirectory() ? [dir] : []; } catch { return []; }
+  }
+  return fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })
+    .filter(d => d.isDirectory()).map(d => path.join(PROJECTS_DIR, d.name));
+}
+
 /** 列表与搜索共用记录标识和同名检测。内部文件路径不进入 API 响应。 */
 function listTranscriptFiles() {
   const out = [];
   const byId = new Map();
-  let dirs = [];
-  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return out; }
-
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue;
-    const dir = path.join(PROJECTS_DIR, d.name);
+  for (const provider of ['claude', ...Object.keys(webDirs)]) {
+    let dirs;
+    try { dirs = transcriptDirs(provider); } catch { continue; }
+    for (const dir of dirs) scanDir(provider, dir);
+  }
+  function scanDir(provider, dir) {
     let files = [];
-    try { files = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try { files = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const f of files) {
       if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
       const file = path.join(dir, f.name);
       let st;
       try { st = fs.lstatSync(file); } catch { continue; }
       if (!st.isFile() || !st.size) continue;
-      const id = path.basename(file, '.jsonl');
-      const row = { id, recordKey: recordKey(file, st), file, st };
+      const base = path.basename(file, '.jsonl');
+      const id = provider === 'claude' ? base : provider + ':' + base;
+      if (sessionProvider(id) !== provider) continue;
+      const row = { id, provider, recordKey: recordKey(file, st), file, st };
       const other = byId.get(id);
       if (other) row.conflict = other.conflict = '多个项目中存在同 ID 会话';
       byId.set(id, row);
@@ -224,12 +255,12 @@ function listTranscriptFiles() {
 function scanSessions() {
   const seen = new Set();
   const customTitles = loadCustomTitles();
-  const out = listTranscriptFiles().map(({ id, recordKey, file, st, conflict }) => {
+  const out = listTranscriptFiles().map(({ id, provider, recordKey, file, st, conflict }) => {
     seen.add(file);
     const meta = parseTranscriptMeta(file, st);
     const customTitle = customTitles[id] || null;
     const row = {
-      id, recordKey,
+      id, provider, recordKey,
       cwd: meta.cwd || '',
       title: customTitle || meta.title || meta.firstUser || '(无标题)',
       ...(customTitle ? { customTitle } : {}),
@@ -292,7 +323,9 @@ function parseTranscriptDetail(lines, textMeta) {
   let lastAssistantId = null;
   let cwd = '';
   let model = null;
+  let effort = '';
   let contextTokens = 0;
+  let contextWindow = 0;
 
   for (const line of lines) {
     if (!line || line[0] !== '{') continue;
@@ -348,8 +381,10 @@ function parseTranscriptDetail(lines, textMeta) {
       const msg = o.message;
       if (!msg || !Array.isArray(msg.content)) continue;
       if (msg.model) model = msg.model;
+      effort = typeof msg.effort === 'string' ? msg.effort : '';
       const tok = calcContextTokens(msg.usage);
       if (tok > 0) contextTokens = tok;
+      if (Number.isFinite(msg.contextWindow)) contextWindow = msg.contextWindow;
       let item = items[items.length - 1];
       const continues = lastAssistantId && msg.id === lastAssistantId && item && item.role === 'assistant';
       if (!continues) {
@@ -375,7 +410,7 @@ function parseTranscriptDetail(lines, textMeta) {
         contextTokens = 0;
         items.push({ role: 'system', text: '（上下文已压缩）' });
       } else if (o.subtype === 'error' && o.message) {
-        items.push({ role: 'system', text: String(o.message) });
+        items.push({ role: 'system', text: String(o.message), isError: true, ts });
       }
     }
   }
@@ -383,21 +418,23 @@ function parseTranscriptDetail(lines, textMeta) {
   return {
     cwd,
     model,
+    effort,
     contextTokens,
+    contextWindow,
     items: items.filter((it) => it.role !== 'assistant' || it.blocks.length),
   };
 }
 
 // 所有操作都先确认唯一目标。旧客户端可以省略 recordKey，但仍不得处理歧义记录。
 function resolveTranscript(id, expectedKey) {
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) return { status: 400, error: '会话 ID 无效' };
+  const provider = sessionProvider(id);
+  if (!provider) return { status: 400, error: '会话 ID 无效' };
   const conflict = { status: 409, error: '会话记录已变更或存在同名副本，请刷新列表并检查记录' };
   let dirs;
-  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return conflict; }
+  try { dirs = transcriptDirs(provider); } catch { return conflict; }
   let found;
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue;
-    const file = path.join(PROJECTS_DIR, d.name, id + '.jsonl');
+  for (const dir of dirs) {
+    const file = path.join(dir, nativeId(id) + '.jsonl');
     let st;
     try { st = fs.lstatSync(file); } catch (err) {
       if (err.code === 'ENOENT') continue;
@@ -406,21 +443,45 @@ function resolveTranscript(id, expectedKey) {
     if (found || !st.isFile() || !st.size) return conflict;
     const key = recordKey(file, st);
     if (expectedKey != null && key !== expectedKey) return conflict;
-    if (parseTranscriptMeta(file, st).sessionId !== id) return conflict;
-    found = { id, file, st, recordKey: key };
+    const meta = parseTranscriptMeta(file, st);
+    if (meta.sessionId !== id) return conflict;
+    found = { id, provider, file, st, recordKey: key, cwd: meta.cwd };
   }
   return found || { status: 404, error: '找不到该会话记录' };
 }
 
-function readSession({ id, file, recordKey }) {
+// 只写入自己创建的转录。已有记录被替换或删除时不能重新创建、追加到别的会话。
+function appendWebRecords(id, expectedKey, records) {
+  const provider = sessionProvider(id);
+  if (!provider || provider === 'claude') throw new Error('CLI 会话 ID 无效');
+  const dir = webDirs[provider];
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error('会话路径不是目录');
+  const file = path.join(dir, nativeId(id) + '.jsonl');
+  const flags = fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0)
+    | (expectedKey ? fs.constants.O_APPEND : fs.constants.O_CREAT | fs.constants.O_EXCL);
+  const fd = fs.openSync(file, flags, 0o600);
+  try {
+    const st = fs.fstatSync(fd);
+    const key = recordKey(file, st);
+    if (!st.isFile() || (expectedKey && expectedKey !== key)) throw new Error('会话记录已变更');
+    const timestamp = new Date().toISOString();
+    fs.writeFileSync(fd, records.map(r => JSON.stringify({ timestamp, ...r, sessionId: id }) + '\n').join(''));
+    return key;
+  } finally { fs.closeSync(fd); }
+}
+
+function readSession({ id, provider, file, recordKey }) {
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return null; }
   const detail = parseTranscriptDetail(raw.split(/\r?\n/));
   return {
-    id, recordKey,
+    id, provider, recordKey,
     cwd: detail.cwd,
     model: detail.model,
+    effort: detail.effort,
     contextTokens: detail.contextTokens,
+    contextWindow: detail.contextWindow,
     items: detail.items,
   };
 }
@@ -489,4 +550,5 @@ function watchTranscripts() {
 module.exports = {
   scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts,
   listTranscriptFiles, loadCustomTitles, readTextTranscript,
+  sessionProvider, nativeId, validNativeId, appendWebRecords,
 };

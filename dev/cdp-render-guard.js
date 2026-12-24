@@ -7,17 +7,16 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { openBrowser } = require('./cdp-fixture');
 const { once } = require('node:events');
-const { WebSocket, WebSocketServer } = require('ws');
+const { WebSocketServer } = require('ws');
 
 const ROOT = path.join(__dirname, '..');
 const DIST = path.join(ROOT, 'web', 'dist');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-render-guard-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
-let chrome, ws;
+const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+let browser;
 
 async function waitFor(fn, label) {
   for (let i = 0; i < 100; i++) {
@@ -28,11 +27,19 @@ async function waitFor(fn, label) {
 }
 
 const sent = [];
+let resetAt;
 // result 会延迟触发列表重读，模拟接口必须与这一步的侧栏数据一致。
 let listedSessions = [];
 const server = http.createServer((req, res) => {
   if (req.url.startsWith('/api/')) {
     res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/cli/quota') {
+      resetAt ??= Date.now() + 1200;
+      const current = Date.now() < resetAt ? { remainingPercent: 0, resetAt } : { remainingPercent: 100 };
+      res.end(JSON.stringify({ provider: 'claude', updatedAt: Date.now(),
+        windows: [{ id: 'five_hour', label: '5 小时', ...current }] }));
+      return;
+    }
     // 桌面联调走真实读写，这里单独验证手机抽屉能显示写入错误。
     if (req.url === '/api/session/flags') {
       res.writeHead(500);
@@ -71,34 +78,12 @@ server.on('upgrade', (req, socket, head) => {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const port = server.address().port;
-  chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--remote-debugging-port=0', `--user-data-dir=${TMP}`, 'about:blank',
-  ], { stdio: 'ignore' });
-  chrome.on('error', (err) => { console.error(err.message); });
-  const portFile = path.join(TMP, 'DevToolsActivePort');
-  await waitFor(() => fs.existsSync(portFile), '浏览器启动');
-  const cdpPort = fs.readFileSync(portFile, 'utf8').split('\n')[0];
-  let page;
-  await waitFor(async () => {
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-    page = targets.find((t) => t.type === 'page');
-    return page?.webSocketDebuggerUrl;
-  }, 'Chrome 创建页面');
-  ws = new WebSocket(page.webSocketDebuggerUrl);
-  await once(ws, 'open');
-  let id = 0;
-  const waiting = new Map();
+  browser = await openBrowser(TMP);
+  const { ws, send: cdp } = browser;
   const uncaught = [];
-  ws.on('message', (data) => {
-    const m = JSON.parse(String(data));
-    if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
+  ws.addEventListener('message', e => {
+    const m = JSON.parse(e.data);
     if (m.method === 'Runtime.exceptionThrown') uncaught.push(m.params.exceptionDetails);
-  });
-  const cdp = (method, params = {}) => new Promise((resolve, reject) => {
-    const key = ++id;
-    waiting.set(key, (m) => m.error ? reject(new Error(m.error.message)) : resolve(m.result));
-    ws.send(JSON.stringify({ id: key, method, params }));
   });
   const evaluate = async (expression) => {
     const r = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -198,8 +183,8 @@ server.on('upgrade', (req, socket, head) => {
       { type: 'text', text: '看这张图' },
     ] }],
   })); true`);
-  await waitFor(() => evaluate("document.querySelectorAll('img').length >= 2 && !document.querySelector('button[title=\"发送\"]').disabled"), '待发缩略图与气泡图片渲染');
-  await evaluate("document.querySelector('main img').click(); true");
+  await waitFor(() => evaluate("document.querySelectorAll('main img[src^=\"data:image/png\"]').length === 2 && !document.querySelector('button[title=\"发送\"]').disabled"), '待发缩略图与气泡图片渲染');
+  await evaluate("document.querySelector('main img[alt=\"图片 1\"]').click(); true");
   await waitFor(() => evaluate("!!document.querySelector('[aria-label=\"图片预览\"]')"), '点击图片打开大图弹层');
   await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); true");
   await waitFor(() => evaluate("!document.querySelector('[aria-label=\"图片预览\"]')"), 'Esc 关闭大图弹层');
@@ -325,10 +310,15 @@ server.on('upgrade', (req, socket, head) => {
 
   // 模拟已登录、已有进程和上下文用量的手机视图，检查按钮实际命中区域，排除被隐藏的桌面版副本。
   await evaluate(`window.__cw.useStore.setState(s => ({
-    boot: { ...s.boot, cookieAuth: true }, cwd: '/tmp/work', procAlive: true,
+    boot: { ...s.boot, cookieAuth: true, quota: true,
+      providers: [{ id: 'claude', version: 'render-test', permissionModes: ['plan'] }] },
+    provider: 'claude', cwd: '/tmp/work', procAlive: true,
     contextTokens: 46000, cost: 0.123, mode: 'plan', sidebarOpen: false
   })); true`);
-  for (const width of [375, 430, 390]) {
+  const quotaText = "document.querySelector('[data-quota]')?.textContent";
+  await waitFor(() => evaluate(quotaText + " === '额度0%'"), '展示已耗尽的额度');
+  await waitFor(() => evaluate(quotaText + " === '额度100%'"), '额度重置后自动重新查询');
+  for (const width of [320, 375, 430, 390]) {
     await cdp('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true });
     await waitFor(() => evaluate('document.documentElement.clientWidth === ' + width), '手机视口 ' + width);
     const header = await evaluate(`(() => {
@@ -357,19 +347,12 @@ server.on('upgrade', (req, socket, head) => {
   await waitFor(() => hitPoint('设置'), '手机菜单设置入口可点击');
   await waitFor(() => hitPoint('退出登录'), '手机菜单退出登录入口可点击');
   assert.equal(uncaught.length, 0);
-  console.log('✅ 375/390/430px 顶栏无溢出、目录可见，390px 菜单内设置和退出登录均可点击');
-  await cdp('Browser.close').catch(() => {});
+  console.log('✅ 320/375/390/430px 顶栏和额度无溢出、目录可见，390px 菜单内设置和退出登录均可点击');
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(async () => {
-  if (ws) ws.terminate();
-  if (chrome && chrome.exitCode === null) {
-    const stopped = once(chrome, 'exit').catch(() => {});
-    chrome.kill();
-    await Promise.race([stopped, sleep(2000)]);
-    if (chrome.exitCode === null) chrome.kill('SIGKILL');
-  }
+  await browser?.close();
   for (const client of wss.clients) client.terminate();
   wss.close();
   server.closeAllConnections();
   await new Promise((r) => server.close(r));
-  fs.rmSync(TMP, { recursive: true, force: true });
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
 });

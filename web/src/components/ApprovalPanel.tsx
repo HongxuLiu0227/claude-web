@@ -108,10 +108,20 @@ function ApprovalCard({ approval, index, count, select }: CardProps) {
             </div>
           )}
         </div>
-        <div className="mb-2 flex items-start gap-1.5 text-muted-foreground">
-          <FolderOpen size={14} className="mt-0.5 shrink-0" />
-          <span className="font-mono wrap-anywhere">{approval.cwd}</span>
-        </div>
+        {approval.commandCwd !== undefined && (
+          <div className="mb-1 flex items-start gap-1.5 font-medium">
+            <FolderOpen size={14} className="mt-0.5 shrink-0" />
+            <span className="shrink-0">命令目录</span>
+            <span className="font-mono whitespace-pre-wrap wrap-anywhere">{approval.commandCwd ?? 'CLI 未提供'}</span>
+          </div>
+        )}
+        {approval.sessionCwd && approval.commandCwd !== approval.sessionCwd && (
+          <div className="mb-1 flex items-start gap-1.5 text-muted-foreground">
+            <FolderOpen size={14} className="mt-0.5 shrink-0" />
+            <span className="shrink-0">会话目录</span>
+            <span className="font-mono whitespace-pre-wrap wrap-anywhere">{approval.sessionCwd}</span>
+          </div>
+        )}
         <Preview approval={approval} />
       </div>
       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-3 py-2 md:px-4">

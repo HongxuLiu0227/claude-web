@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Folder, FolderOpen, Pin, Plus, Search, Star, X } from 'lucide-react';
 import { Dialog } from 'radix-ui';
 import { LS, setState, useStore } from '@/lib/store';
+import { providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
 import { deleteSession, openSession, renameSession, setSessionFlag } from '@/lib/sessions';
 import { cn } from '@/lib/utils';
 import type { SessionMeta } from '@/lib/types';
@@ -171,6 +173,9 @@ function SidebarContent({
   const chatId = useStore((s) => s.chatId);
   const sessionId = useStore((s) => s.sessionId);
   const boot = useStore((s) => s.boot);
+  const provider = useStore(s => s.provider);
+  const cli = boot?.providers?.find(p => p.id === provider);
+  const version = cli ? cli.version : boot?.claudeVersion;
   const query = useStore(s => s.search);
   const searchMessages = useStore(s => s.searchMessages);
   const searchLabel = searchMessages ? '搜索消息' : '搜索会话';
@@ -189,7 +194,7 @@ function SidebarContent({
     for (const s of sessions) {
       if (s.favorite && !s.conflict) favorites++;
       else if (favoritesOnly) continue;
-      if (q && !(s.title + ' ' + s.cwd).toLowerCase().includes(q)) continue;
+      if (q && !(s.title + ' ' + s.cwd + ' ' + providerLabel[s.provider ?? 'claude']).toLowerCase().includes(q)) continue;
       if (s.pinnedAt && !s.conflict) {
         pinned.push(s);
         continue;
@@ -230,8 +235,9 @@ function SidebarContent({
   return (
     <>
       <div className="sidebar-header flex items-center justify-between px-4 h-14 border-b border-border shrink-0">
-        <div className="sidebar-brand flex items-center gap-2 font-semibold">
-          <span className="text-primary text-lg">✦</span> Claude Web
+        <div className="sidebar-brand flex min-w-0 items-center gap-2 font-semibold max-lg:text-sm">
+          <ProviderIcon provider={provider} className="size-5 shrink-0" />
+          <span className="truncate">{providerLabel[provider]} Web</span>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -404,6 +410,10 @@ function SidebarContent({
                       {s.favorite && <Star size={12} aria-label="已收藏" className="shrink-0 fill-current text-amber" />}
                     </div>
                     <div className="flex gap-1.5 items-center text-xs text-muted-foreground mt-0.5">
+                      <span className="flex min-w-0 items-center gap-1">
+                        <ProviderIcon provider={s.provider ?? 'claude'} className="size-3.5 shrink-0" />
+                        <span className="truncate">{providerLabel[s.provider ?? 'claude']}</span>
+                      </span>
                       {pinned && <span className="truncate" title={s.cwd}>{shortPath(s.cwd) || '未指定项目'} ·</span>}
                       <span className="shrink-0">{timeAgo(s.mtime)} · {s.msgs} 条</span>
                     </div>
@@ -427,10 +437,10 @@ function SidebarContent({
 
       )}
       {exportTarget && <ExportDialog target={exportTarget} onClose={() => setExportTarget(null)} />}
-      <div className="sidebar-version shrink-0 px-4 py-2 border-t border-border text-[11px] text-muted-foreground truncate" title={boot?.claude}>
-        {boot?.claudeVersion
-          ? `Claude Code ${boot.claudeVersion.replace(' (Claude Code)', '')}`
-          : '⚠ 未检测到 claude CLI'}
+      <div className="sidebar-version shrink-0 px-4 py-2 border-t border-border text-[11px] text-muted-foreground truncate" title={cli?.bin ?? boot?.claude}>
+        {version
+          ? `${cli?.name ?? 'Claude Code'} ${version.replace(' (Claude Code)', '').replace(/^codex-cli /, '')}`
+          : boot ? '⚠ 未检测到 ' + (cli?.name ?? 'Claude Code') : '正在检测 CLI…'}
       </div>
     </>
   );

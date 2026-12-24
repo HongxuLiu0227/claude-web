@@ -18,10 +18,7 @@ const path = require('path');
 const folderChecks = require('./folder-browser-checks');
 
 const ROOT = path.join(__dirname, '..');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PORT_CDP = 9343;
-const PORT_SRV = 7795;
-const PORT_REMOTE = 7797;
+const { openBrowser, serverUrl } = require('./cdp-fixture');
 const TOKEN = 'cdp-perm-token';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-cdp-perm-'));
 const MOCK_LOG = path.join(TMP, 'mock.jsonl');
@@ -30,58 +27,35 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   /* ---- mock 服务端 ---- */
   fs.mkdirSync(path.join(TMP, 'claude-home', 'projects'), { recursive: true });
-  const mockServer = (port, ...args) => spawn(process.execPath, [
+  const mockServer = (...args) => spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
-    '--host', '127.0.0.1', '--port', String(port), '--open', 'false', '--token', TOKEN, ...args,
+    '--host', '127.0.0.1', '--port', '0', '--open', 'false', '--token', TOKEN, ...args,
   ], {
     env: {
       ...process.env,
       CLAUDE_EXE: path.join(ROOT, 'dev', 'mock-claude.js'),
+      CODEX_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
+      AGY_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
+      MOCK_NO_IMAGES: '1',
+      MOCK_MODEL_LIMITS: '1',
       HOME: TMP, USERPROFILE: TMP,
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const srv = mockServer(PORT_SRV);
+  const srv = mockServer();
   // 不建公网隧道。不同端口使 Chrome 的本地权限偏好与远程默认值相互隔离。
   const roots = folderChecks.createRoots(TMP);
-  const remote = mockServer(PORT_REMOTE, '--secure-remote', ...roots.flatMap(p => ['--browse-root', p]));
+  const remote = mockServer('--secure-remote', ...roots.flatMap(p => ['--browse-root', p]));
   for (const server of [srv, remote]) {
     server.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
   }
-  await sleep(1200);
-
-  const chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-first-run',
-    `--remote-debugging-port=${PORT_CDP}`, `--user-data-dir=${path.join(TMP, 'chrome')}`, 'about:blank',
-  ], { stdio: 'ignore' });
-
+  let browser;
   try {
-    let targets = null;
-    for (let i = 0; i < 40; i++) {
-      try {
-        const r = await fetch(`http://127.0.0.1:${PORT_CDP}/json/list`);
-        targets = await r.json();
-        if (targets.length) break;
-      } catch { /* not up */ }
-      await sleep(250);
-    }
-    const page = targets.find((t) => t.type === 'page') || targets[0];
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-
-    let id = 0;
-    const waiting = new Map();
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
-    };
-    const send = (method, params = {}) => new Promise((res, rej) => {
-      const i = ++id;
-      waiting.set(i, (m) => (m.error ? rej(new Error(method + ': ' + JSON.stringify(m.error))) : res(m.result)));
-      ws.send(JSON.stringify({ id: i, method, params }));
-    });
+    const [base, remoteBase] = await Promise.all([serverUrl(srv), serverUrl(remote)]);
+    browser = await openBrowser(TMP);
+    const { ws, send } = browser;
     await send('Page.enable');
     await send('Runtime.enable');
     await send('Network.enable');
@@ -146,7 +120,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       return false;
     };
 
-    await send('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
+    await send('Page.navigate', { url: `${base}/?token=${TOKEN}` });
     await waitForJs('!!window.__cw?.useStore.getState().boot', '应用启动');
 
     /* 新建对话 */
@@ -199,15 +173,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${isNewProc ? '✅' : '❌'} 第二条在新进程运行（配置变更触发重启）`);
     console.log(`${hasPlan ? '✅' : '❌'} 新进程实际 argv 含 --permission-mode plan`, argv2.join(' '));
 
-    /* 设置默认 plan，但把当前会话手动选为 bypass；新对话必须重新采用设置中的默认值。 */
-    await click(`[...document.querySelectorAll('button')].find(x => x.title.startsWith('设置（'))`);
-    await sleep(300);
-    await click(`document.querySelector('[role="dialog"] [role="combobox"]')`);
-    await sleep(200);
-    await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes('只读规划'))`);
-    await waitForJs(`document.querySelector('[role="dialog"] [role="combobox"]').textContent.includes('只读规划') && !document.querySelector('[role="listbox"]')`, '默认权限选择完成');
-    await click(`[...document.querySelectorAll('[role="dialog"] button')].find(x => x.textContent.trim() === '保存')`);
-    await waitForJs(`window.__cw.useStore.getState().settings.defPerm === 'plan' && !document.querySelector('[role="dialog"]')`, '设置保存并关闭弹窗');
+    const saveDefault = async (mode, label) => {
+      await click(`[...document.querySelectorAll('button')].find(x => x.title.startsWith('设置（'))`);
+      await sleep(300);
+      await click(`document.querySelector('[role="dialog"] [role="combobox"]')`);
+      await sleep(200);
+      await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.includes('${label}'))`);
+      await waitForJs(`document.querySelector('[role="dialog"] [role="combobox"]').textContent.includes('${label}') && !document.querySelector('[role="listbox"]')`, '默认权限选择完成');
+      await click(`[...document.querySelectorAll('[role="dialog"] button')].find(x => x.textContent.trim() === '保存')`);
+      await waitForJs(`window.__cw.useStore.getState().settings.defPerm === '${mode}' && !document.querySelector('[role="dialog"]')`, '设置保存并关闭弹窗');
+    };
+    await saveDefault('plan', '只读规划');
     await click(`document.querySelector('header [role="combobox"]')`);
     await sleep(200);
     await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.trim() === '全自动')`);
@@ -252,13 +228,41 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${resetToDefault ? '✅' : '❌'} 新对话采用设置中的 plan，不继承上一会话的全自动`);
     console.log(`${emptyStatePreserved ? '✅' : '❌'} 空会话首帧 permissionMode=null，页面仍为只读规划`);
     console.log(`${defaultApplied ? '✅' : '❌'} 新对话首条恰好执行一次，实际 argv 含 --permission-mode plan`, defaultArgv.join(' '));
+    // 欢迎页写入失败后仍沿用内存设置，不能让磁盘上的旧默认值扩大权限。
+    const beforeReload = await evaluate("localStorage.removeItem('cw.current'); performance.timeOrigin");
+    await send('Page.navigate', { url: `${base}/?token=${TOKEN}` });
+    await waitForJs(() => evaluate(`performance.timeOrigin !== ${beforeReload} && !!window.__cw?.useStore.getState().boot`).catch(() => false), '返回欢迎页');
+    assert.equal(await evaluate('window.__cw.useStore.getState().chatId'), '');
+    await evaluate(`localStorage.setItem('cw.settings', JSON.stringify({ defPerm: 'bypassPermissions' }));
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'cw.settings') throw new DOMException('存储已满', 'QuotaExceededError');
+        return write.call(this, key, value);
+      }; true`);
+    await saveDefault('manual', '人工审批');
+    assert(await evaluate(`window.__cw.useStore.getState().hint.text.includes('仅在当前页面生效')
+      && JSON.parse(localStorage.getItem('cw.settings')).defPerm === 'bypassPermissions'`));
+    await evaluate('Storage.prototype.setItem = write; true');
+    await click(`document.querySelector('aside button[title="新建对话"]')`);
+    await waitForJs(`document.querySelector('[role="dialog"]')?.getAnimations().length === 0`, '新会话窗口');
+    await typeIn('input[placeholder="/path/to/project"]', roots[1]);
+    await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
+    await waitForJs(`window.__cw.useStore.getState().chatId && !document.querySelector('[role="dialog"]')`, '新会话已创建');
+    await evaluate("window.__cw.send('CDP-PERM 存储写满')");
+    await waitForJs("window.__cw.useStore.getState().cost > 0", '人工审批模式下的第一条回复');
+    const manualLog = fs.readFileSync(MOCK_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+    const first = manualLog.find(r => r.event === 'msg' && r.text === 'CDP-PERM 存储写满');
+    const args = manualLog.find(r => r.event === 'start' && r.pid === first.pid).argv;
+    assert.equal(args[args.indexOf('--permission-mode') + 1], 'manual');
+    console.log('✅ 欢迎页存储写满时明确提示，首条消息以人工审批启动');
     assert.equal(remote.exitCode, null, '远程模式测试服务启动失败');
     await require('./approval-browser-checks')({
-      url: `http://127.0.0.1:${PORT_REMOTE}/?token=${TOKEN}`,
+      url: `${remoteBase}/?token=${TOKEN}`,
       project: path.join(TMP, 'claude-home', 'projects', 'approval'),
       send, evaluate, click, typeIn, waitFor: waitForJs, decisions,
     });
     await folderChecks.checkRemote({ roots, send, evaluate, click, typeIn, waitFor: waitForJs, frames });
+    await require('./provider-browser-checks')({ send, evaluate, click, typeIn, waitFor: waitForJs });
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
 
     const pass = notReverted && msg2 && isNewProc && hasPlan
@@ -266,10 +270,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(pass ? '\n全部通过' : '\n存在失败');
     process.exitCode = pass ? 0 : 1;
   } finally {
-    try { chrome.kill(); } catch { /* ignore */ }
+    await browser?.close();
     srv.kill();
     remote.kill();
     await sleep(300);
-    fs.rmSync(TMP, { recursive: true, force: true });
+    fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
   }
 })().catch((e) => { console.error('失败:', e.message); process.exit(1); });

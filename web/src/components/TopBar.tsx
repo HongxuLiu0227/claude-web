@@ -1,8 +1,11 @@
 /* 顶栏：☰(移动端)、cwd、会话/模型元信息、状态 pill、成本 pill、权限模式下拉、设置按钮 */
-import { Ellipsis, LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { ChevronDown, Ellipsis, LogOut, Menu, Moon, Power, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { DropdownMenu } from 'radix-ui';
 import { setState, useStore } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
+import { effortLabel, permissionLabel, providerLabel } from '@/lib/providers';
+import { ProviderIcon } from '@/components/ProviderIcon';
+import { QuotaButton } from '@/components/QuotaButton';
 import { closeChatSSE, closeProcess } from '@/lib/stream';
 import { toggleTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -17,15 +20,7 @@ const STATUS_TEXT: Record<string, string> = {
   error: '出错',
 };
 
-const MODE_LABEL: Record<string, string> = {
-  bypassPermissions: '全自动',
-  manual: '人工审批',
-  acceptEdits: '自动改文件',
-  default: '默认（受限）',
-  plan: '只读规划',
-};
-
-const DEFAULT_PERMS = Object.keys(MODE_LABEL);
+const DEFAULT_PERMS = ['bypassPermissions', 'manual', 'acceptEdits', 'default', 'plan'];
 
 function resolveContextWindow(modelId: string, specifiedModel: string, tokens: number, reported: number): number {
   if (reported > 0 && reported >= tokens) return reported;
@@ -46,6 +41,8 @@ export function TopBar() {
   const sessionId = useStore((s) => s.sessionId);
   const modelId = useStore((s) => s.modelId);
   const specifiedModel = useStore((s) => s.settings.model);
+  const activeEffort = useStore(s => s.activeEffort);
+  const specifiedEffort = useStore(s => s.settings.effort);
   const status = useStore((s) => s.status);
   const waiting = useStore((s) => !!s.approvals.length);
   const procAlive = useStore((s) => s.procAlive);
@@ -55,7 +52,11 @@ export function TopBar() {
   const mode = useStore((s) => s.mode);
   const theme = useStore((s) => s.theme);
   const boot = useStore((s) => s.boot);
-  const permModes = boot?.permissionModes ?? DEFAULT_PERMS;
+  const provider = useStore(s => s.provider);
+  const cli = boot?.providers?.find(p => p.id === provider);
+  const loggedOut = useStore(s => s.loginRequired);
+  const showQuota = !!(boot?.quota && cli?.version && !loggedOut);
+  const permModes = cli?.permissionModes ?? boot?.permissionModes ?? DEFAULT_PERMS;
   const cookieAuth = boot?.cookieAuth;
 
   const logout = async () => {
@@ -65,24 +66,33 @@ export function TopBar() {
   };
 
   const busy = status === 'running' || status === 'starting';
-  const ctxLimit = resolveContextWindow(modelId, specifiedModel, contextTokens, contextWindow);
+  const ctxLimit = provider === 'claude' ? resolveContextWindow(modelId, specifiedModel, contextTokens, contextWindow) : contextWindow;
   const estimate = contextWindow === ctxLimit ? '' : '约 ';
-  const ctxPct = contextTokens > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / ctxLimit) * 100))) : 0;
+  const ctxPct = contextTokens > 0 && ctxLimit > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / ctxLimit) * 100))) : 0;
+  const usage = [
+    provider === 'claude' && '$' + (cost || 0).toFixed(4),
+    contextTokens > 0 && '上下文 ' + formatCompactTokens(contextTokens) + (ctxLimit ? ' / ' + estimate + formatCompactTokens(ctxLimit) : ''),
+  ].filter(Boolean).join(' · ');
 
+  const effort = effortLabel(activeEffort || specifiedEffort || '');
+  const mobileDetails = [effort, ctxPct && `上下文 ${estimate}${ctxPct}%`].filter(Boolean).join(' · ');
   const metaBits = [
-    sessionId ? `会话 ${sessionId.slice(0, 8)}` : '',
+    cli?.name ?? providerLabel[provider],
+    effort ? `思考 ${effort}` : boot?.modelOptions ? '思考 默认' : '',
+    activeEffort && activeEffort !== specifiedEffort ? `下轮 ${specifiedEffort ? effortLabel(specifiedEffort) : 'CLI 默认'}` : '',
     modelId ? `模型 ${modelId}` : '',
-    specifiedModel ? `指定 ${specifiedModel}` : '',
+    specifiedModel && specifiedModel !== modelId ? `指定 ${specifiedModel}` : '',
+    sessionId ? `会话 ${sessionId.split(':').at(-1)?.slice(0, 8)}` : '',
   ].filter(Boolean).join(' · ');
   const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || '未选择工作目录';
   const actions = [
     ...(procAlive ? [{
-      label: '释放后台进程', title: '释放后台 claude 进程（保留对话记录，下次发消息自动恢复）',
+      label: '释放后台进程', title: '释放后台进程（保留对话记录，下次发消息自动恢复）',
       icon: Power, run: () => void closeProcess(), color: 'hover:text-amber',
     }] : []),
     { label: theme === 'dark' ? '切换亮色主题' : '切换暗色主题',
       icon: theme === 'dark' ? Sun : Moon, run: toggleTheme },
-    { label: '设置', title: '设置（模型 / 额外参数 / 默认权限）',
+    { label: '设置', title: provider === 'claude' ? '设置（模型 / 思考强度 / 额外参数 / 默认权限）' : '设置（模型 / 思考强度 / 默认权限）',
       icon: SettingsIcon, run: () => setState({ settingsOpen: true }) },
     ...(cookieAuth ? [{
       label: '退出登录', icon: LogOut, run: () => void logout(), color: 'hover:text-destructive',
@@ -100,22 +110,32 @@ export function TopBar() {
         <Menu size={18} />
       </button>
 
-      <div className="flex-1 min-w-0">
-        <div className="font-mono text-xs truncate" title={cwd}>
+      <button type="button" className="flex-1 min-w-0 text-left group py-1.5"
+        title="选择模型和思考强度" onClick={() => setState({ settingsOpen: true })}>
+        <span className="block font-mono text-xs truncate" title={cwd}>
           <span className="lg:hidden">{folder}</span>
           <span className="hidden lg:inline">{cwd || '未选择工作目录'}</span>
-        </div>
-        <div className="text-xs text-muted-foreground truncate">
-          <span className="hidden lg:inline">{metaBits}</span>
-          <span className={cn('lg:hidden', ctxPct >= 85 && 'text-destructive')}>
-            {contextTokens ? `上下文 ${estimate}${ctxPct}%` : modelId || specifiedModel}
-          </span>
-        </div>
-      </div>
+        </span>
+        <span className="flex items-center gap-1 text-xs text-muted-foreground group-hover:text-foreground">
+          <ProviderIcon provider={provider} className="size-3.5 shrink-0" />
+          <span className="hidden lg:block truncate" title={metaBits}>{metaBits}</span>
+          {showQuota && status !== 'idle' ? (
+            <span className={cn('lg:hidden truncate', status === 'error' ? 'text-destructive' : waiting ? 'text-amber' : 'text-primary')}>
+              {waiting ? '等待审批' : STATUS_TEXT[status]}
+            </span>
+          ) : <span className={cn('lg:hidden truncate', ctxPct >= 85 && 'text-destructive')}>
+            <span className={cn(mobileDetails && 'max-sm:sr-only')}>{providerLabel[provider]}{mobileDetails && ' · '}</span>
+            {mobileDetails}
+          </span>}
+          <ChevronDown size={12} className="shrink-0" />
+        </span>
+      </button>
 
       <div className="flex items-center gap-1 lg:gap-2 shrink-0">
+        {showQuota && <QuotaButton key={provider} provider={provider} />}
         <span className={cn(
           'text-xs px-2 py-1 rounded-full border',
+          showQuota && 'max-lg:sr-only',
           status === 'idle' && 'text-green border-green/30',
           busy && !waiting && 'text-primary border-primary/30 animate-pulse',
           waiting && 'text-amber border-amber/40 bg-amber/10',
@@ -123,12 +143,12 @@ export function TopBar() {
         )}>
           {waiting ? '等待审批' : STATUS_TEXT[status] || '空闲'}
         </span>
-        <span className="hidden lg:inline text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
+        {provider === 'claude' && <span className="hidden lg:inline text-xs px-2 py-1 rounded-full border border-border text-muted-foreground font-mono">
           ${(cost || 0).toFixed(4)}
-        </span>
+        </span>}
         {contextTokens > 0 && (
           <span
-            title={`当前上下文 ${contextTokens.toLocaleString()} / ${estimate}${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 && !estimate ? ' · 接近上限，建议发 /compact 压缩' : ''}`}
+            title={ctxLimit ? `当前上下文 ${contextTokens.toLocaleString()} / ${estimate}${ctxLimit.toLocaleString()} tokens (${ctxPct}%)${ctxPct >= 80 && !estimate && provider === 'claude' ? ' · 接近上限，建议发 /compact 压缩' : ''}` : usage}
             className={cn(
               'hidden lg:inline text-xs px-2 py-1 rounded-full border font-mono transition-colors',
               ctxPct >= 85
@@ -138,7 +158,7 @@ export function TopBar() {
                   : 'border-border text-muted-foreground',
             )}
           >
-            {estimate}{formatCompactTokens(contextTokens)} · {ctxPct}%
+            {estimate}{formatCompactTokens(contextTokens)}{ctxPct ? ` · ${ctxPct}%` : ' tokens'}
           </span>
         )}
 
@@ -152,13 +172,13 @@ export function TopBar() {
             setHint('权限模式已切换，下一条消息生效');
           }}
         >
-          <SelectTrigger className="h-8 w-[110px] text-xs border-border bg-transparent">
+          <SelectTrigger className="h-8 w-[110px] max-sm:w-[96px] max-sm:px-2 max-sm:gap-1 text-xs border-border bg-transparent">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             {permModes.map((m) => (
               <SelectItem key={m} value={m} className="text-xs">
-                {MODE_LABEL[m] || m}
+                {permissionLabel(provider, m)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -188,7 +208,7 @@ export function TopBar() {
               <DropdownMenu.Label className="px-3 py-2 text-xs leading-5 text-muted-foreground break-all">
                 <div>{cwd}</div>
                 <div>{metaBits}</div>
-                <div>${(cost || 0).toFixed(4)}{contextTokens > 0 && ` · 上下文 ${formatCompactTokens(contextTokens)} / ${estimate}${formatCompactTokens(ctxLimit)}`}</div>
+                {usage && <div>{usage}</div>}
               </DropdownMenu.Label>
               <DropdownMenu.Separator className="my-1 h-px bg-border" />
               {actions.map(({ label, icon: Icon, run }) => (

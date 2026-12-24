@@ -1,6 +1,19 @@
 /* 与后端 API 契约对应的类型定义 */
 
+export type Provider = 'claude' | 'codex' | 'antigravity';
+
+export interface ProviderInfo {
+  id: Provider;
+  name: string;
+  bin: string;
+  version: string | null;
+  permissionModes: string[];
+}
+
 export interface BootInfo {
+  providers?: ProviderInfo[];
+  modelOptions?: boolean;
+  quota?: boolean;
   claude: string;
   claudeVersion: string | null;
   claudeHome: string;
@@ -16,6 +29,7 @@ export interface BootInfo {
 }
 
 export interface SessionMeta {
+  provider?: Provider;
   id: string;
   recordKey?: string;
   conflict?: string;
@@ -33,6 +47,7 @@ export interface SessionMeta {
 }
 
 export interface MessageHit {
+  provider?: Provider;
   id: string;
   recordKey: string;
   cwd: string;
@@ -50,7 +65,8 @@ export type Status = 'idle' | 'starting' | 'running' | 'error';
 /** 只用于展示。提交决定时仅发审批编号，实际工具参数由服务端保管。 */
 export interface Approval {
   id: string;
-  cwd: string; // 与请求同一帧的进程工作目录
+  sessionCwd: string;
+  commandCwd?: string | null; // null 表示命令未声明目录，不用会话目录代填
   toolName: string;
   toolUseId?: string;
   description?: string;

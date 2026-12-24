@@ -1,14 +1,17 @@
 'use strict';
 /* HTTP 层：Express 路由 + 静态服务 + 自检/启动。
- *   GET  /api/bootstrap         启动信息（claude 路径/版本/默认 cwd）
+ *   GET  /api/bootstrap         启动信息（CLI 路径/版本/支持的权限/默认 cwd）
  *   GET  /api/sessions          历史会话列表
+ *   POST /api/cli/models        查询 CLI 可选模型与思考强度
+ *   POST /api/cli/quota         查询当前 CLI 账号的剩余额度和重置时间
+ *   POST /api/cli/sessions      查看指定目录的终端会话，传 sessionId 则导入该会话的文本记录
  *   POST /api/sessions/search   历史消息全文搜索 {query,favoritesOnly?,offset?}
  *   GET  /api/session?id=       单个会话回放
  *   POST /api/session/export    导出 Markdown {id,recordKey}
  *   POST /api/session/flags     设置置顶或收藏 {id,recordKey,pinned?,favorite?}
  *   WS   /api/events            单个 chat 的事件流（WebSocket）
  *   WS   /api/sessions/events   全局列表变化通知（WebSocket）
- *   POST /api/chat              发消息 {chatId,cwd,text,sessionId?,permissionMode?,model?,extraArgs?,requestId?,deliveryEpoch?}
+ *   POST /api/chat              发消息 {chatId,cwd,text,provider?,sessionId?,permissionMode?,model?,effort?,extraArgs?,requestId?,deliveryEpoch?}
  *   POST /api/delivery          查投递回执并封存未到达的编号 {chatId,requestId,deliveryEpoch}
  *   POST /api/approval          回答当前进程发起的一次工具审批 {chatId,approvalId,decision}
  *   POST /api/stop              interrupt 当前回合
@@ -24,17 +27,24 @@ const express = require('express');
 
 const {
   argv, ROOT, WEB_DIST, CLAUDE_HOME, PROJECTS_DIR,
-  PORT, HOST, PERMISSION_MODES, TOKEN, PASSWORD,
+  PORT, HOST, TOKEN, PASSWORD,
   REMOTE_CAP, ALLOW_REMOTE_BYPASS,
 } = require('./config');
-const { scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts } = require('./transcripts');
+const {
+  scanSessions, resolveTranscript, readSession, renameSession, deleteSessionFile, watchTranscripts, validNativeId,
+} = require('./transcripts');
 const { loadSessionFlags, setSessionFlags } = require('./session-flags');
 const { searchMessages } = require('./search');
 const { exportSession } = require('./export');
 const {
-  CLAUDE_BIN, normalizeImages, probeVersion, chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat,
+  normalizeImages, chats, getChat, findChat, forgetChat, applyRemotePolicy, submitMessage, stopChat,
   terminateChat, broadcastState, shutdownAll, log,
 } = require('./claude');
+const { providers, probeProviders } = require('./providers');
+const { readNativeSessions } = require('./cli-history');
+const { readModelOptions } = require('./model-options');
+const { readQuota } = require('./quota');
+const { readClaudeOptions } = require('./claude-options');
 const { globalClients, attach, broadcastSessionsChanged } = require('./channel');
 const { WebSocketServer } = require('ws');
 const http = require('http');
@@ -51,6 +61,7 @@ const { createFolderBrowser } = require('./folders');
 const deliveries = createDeliveryLedger();
 
 function exists(p) { try { fs.accessSync(p); return true; } catch { return false; } }
+function isDirectory(p) { try { return fs.statSync(p).isDirectory(); } catch { return false; } }
 
 /* ------------------------------------------------------------------ */
 /* Express app                                                         */
@@ -153,14 +164,19 @@ function serveStatic(req, res) {
 
 /* --- 启动信息 --- */
 app.get('/api/bootstrap', async (req, res) => {
-  const version = await probeVersion();
+  const list = await probeProviders();
+  const claude = list.find(p => p.id === 'claude');
   res.json({
-    claude: CLAUDE_BIN,
-    claudeVersion: version,
+    providers: list,
+    modelOptions: true,
+    quota: true,
+    // 保留原字段，旧页面仍按 Claude 的能力工作。
+    claude: claude.bin,
+    claudeVersion: claude.version,
     claudeHome: CLAUDE_HOME,
     defaultCwd: process.cwd(),
     home: os.homedir(),
-    permissionModes: PERMISSION_MODES.filter(m => m !== 'bypassPermissions' || !REMOTE_CAP || ALLOW_REMOTE_BYPASS),
+    permissionModes: claude.permissionModes,
     platform: process.platform,
     remoteCap: REMOTE_CAP,
     remoteFolders: REMOTE_CAP,
@@ -198,6 +214,69 @@ app.get('/api/sessions', (req, res) => {
 
 /* 搜索词只放请求体，不进入 URL 和审计日志。 */
 app.post('/api/sessions/search', searchMessages);
+
+// 每个 CLI 在独立的空目录里探测，模型目录与聊天工作目录无关。并发打开只启动一次。
+const catalogs = new Map();
+function catalogFor(provider) {
+  const last = catalogs.get(provider);
+  if (last && last.until > Date.now()) return last.promise;
+  const signal = AbortSignal.timeout(20000);
+  const promise = provider === 'claude' ? readClaudeOptions(signal) : readModelOptions({ provider }, signal);
+  catalogs.set(provider, { promise, until: Date.now() + 60000 });
+  promise.catch(() => { if (catalogs.get(provider)?.promise === promise) catalogs.delete(provider); });
+  return promise;
+}
+
+function validModel(model) {
+  return typeof model === 'string' && model.length <= 256 && !/[\x00-\x1f\x7f]/.test(model) && !model.trim().startsWith('-');
+}
+
+app.post('/api/cli/models', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { provider, model = '' } = req.body || {};
+  if (typeof provider !== 'string' || !Object.hasOwn(providers, provider) || !providers[provider].bin || !validModel(model)) {
+    return res.status(400).json({ error: '请检查 CLI 和模型 ID' });
+  }
+  try {
+    const data = await catalogFor(provider);
+    const selected = data.models.find(m => m.id === model.trim());
+    res.json(model.trim() ? { ...data, efforts: selected?.efforts ?? [], defaultEffort: selected?.defaultEffort } : data);
+  } catch (err) {
+    res.status(503).json({ error: '无法查询模型列表：' + err.message });
+  }
+});
+
+app.post('/api/cli/quota', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { provider, refresh = false } = req.body || {};
+  if (typeof provider !== 'string' || !Object.hasOwn(providers, provider) || typeof refresh !== 'boolean'
+      || !(await probeProviders()).some(p => p.id === provider && p.version)) {
+    return res.status(400).json({ error: '请检查所选 CLI 和刷新选项' });
+  }
+  try {
+    res.json({ provider, ...await readQuota(provider, refresh) });
+  } catch {
+    res.status(503).json({ error: '暂时无法读取额度，请检查主机上的 CLI 版本和登录状态' });
+  }
+});
+
+app.post('/api/cli/sessions', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { provider, cwd, cursor, sessionId } = req.body || {};
+  if (!['codex', 'antigravity'].includes(provider) || typeof cwd !== 'string' || !cwd || !isDirectory(cwd)
+      || (cursor != null && (typeof cursor !== 'string' || cursor.length > 4096))
+      || (sessionId != null && !validNativeId(sessionId))) {
+    return res.status(400).json({ error: '请检查 CLI、工作目录和会话标识' });
+  }
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  try {
+    const data = await readNativeSessions({ provider, cwd: path.resolve(cwd), cursor, sessionId }, controller.signal);
+    if (!res.destroyed) res.json(data);
+  } catch (err) {
+    if (!res.destroyed) res.status(409).json({ error: '无法读取终端会话：' + err.message });
+  }
+});
 
 /* --- 单个会话内容 --- */
 app.get('/api/session', (req, res) => {
@@ -349,7 +428,7 @@ app.post('/api/delivery', (req, res) => {
 
 /* --- 发送消息 ---
  * 准入原则：先构造本次请求并检查是否可接受，通过前不更新 chat 的权限/模型/额外参数。 */
-app.post('/api/chat', (req, res) => {
+app.post('/api/chat', async (req, res) => {
   const body = req.body || {};
   const chatId = body.chatId;
   if (typeof chatId !== 'string' || !chatId) return res.status(400).json({ error: 'missing chatId' });
@@ -371,17 +450,41 @@ app.post('/api/chat', (req, res) => {
   if (!text.trim() && !imgCheck.images.length) {
     return res.status(400).json({ error: '消息内容不能为空' });
   }
-  const chat = getChat(chatId, body.cwd);
+  const provider = body.provider === undefined ? 'claude' : body.provider;
+  if (typeof provider !== 'string' || !Object.hasOwn(providers, provider)) {
+    return res.status(400).json({ error: '未知的 CLI' });
+  }
+  const { modes } = providers[provider];
+  if (!providers[provider].bin) {
+    return res.status(400).json({ error: '主机未检测到 ' + providers[provider].name + '，请运行 npm run doctor' });
+  }
+  if (provider !== 'claude' && body.permissionMode !== undefined && !modes.includes(body.permissionMode)) {
+    return res.status(400).json({ error: '所选 CLI 不支持此权限模式' });
+  }
+  if (body.model !== undefined && !validModel(body.model)) {
+    return res.status(400).json({ error: '模型 ID 无效' });
+  }
+  const effort = body.effort;
+  if (effort !== undefined && effort !== '' && (typeof effort !== 'string'
+      || !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)
+      || (provider === 'claude' && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)))) {
+    return res.status(400).json({ error: '思考强度无效' });
+  }
+  const chat = getChat(chatId);
 
   const msg = {
+    provider,
+    recordKey: typeof body.recordKey === 'string' ? body.recordKey : '',
     text,
     pageId: typeof body.pageId === 'string' ? body.pageId : '',
     images: imgCheck.images,
     cwd: typeof body.cwd === 'string' ? body.cwd : '',
     sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
-    permissionMode: PERMISSION_MODES.includes(body.permissionMode) ? body.permissionMode : chat.permissionMode,
+    permissionMode: modes.includes(body.permissionMode) ? body.permissionMode :
+      (provider === 'claude' ? chat.permissionMode : 'manual'),
     model: typeof body.model === 'string' ? body.model.trim() : chat.model,
-    extraArgs: typeof body.extraArgs === 'string' ? body.extraArgs : chat.extraArgs,
+    effort: effort ?? '',
+    extraArgs: provider === 'claude' ? (typeof body.extraArgs === 'string' ? body.extraArgs : chat.extraArgs) : '',
   };
 
   /* 远程默认人工审批。全自动和额外参数的限制也在构造 CLI 参数时执行。 */
@@ -389,14 +492,18 @@ app.post('/api/chat', (req, res) => {
 
   // cwd 只在新会话（无进程）时可由请求指定；已有进程/清理中的会话沿用 chat.cwd
   const targetCwd = (msg.cwd && !chat.proc) ? msg.cwd : chat.cwd;
-  if (!targetCwd || !exists(targetCwd)) {
+  if (provider !== 'claude' && msg.cwd && chat.proc && path.relative(chat.cwd, msg.cwd)) {
+    return res.status(409).json({ error: '工作目录与运行中的会话不一致。' });
+  }
+  if (!targetCwd || !isDirectory(targetCwd)) {
     return res.status(400).json({ error: '工作目录不存在：' + (targetCwd || '(空)') });
   }
-  msg.cwd = targetCwd;
+  msg.cwd = provider === 'claude' ? targetCwd : path.resolve(targetCwd);
 
   // submitMessage 同步执行，若意外抛错，不能把已经可能写入 stdin 的请求当作未发送。
   if (receipt) receipt.status = 'unknown';
-  const r = submitMessage(chat, msg);
+  const submitted = submitMessage(chat, msg);
+  const r = submitted.admission ? await submitted.admission : submitted;
   if (r && r.ok === false) {
     if (receipt) receipt.status = 'rejected';
     audit('chat-rejected', { ip: clientIp(req), chatId, reason: r.reason });
@@ -409,13 +516,14 @@ app.post('/api/chat', (req, res) => {
   }
   audit('chat', {
     ip: clientIp(req),
+    provider,
     chatId,
     cwd: chat.cwd,
     permissionMode: msg.permissionMode,
     ...(msg.images.length ? { images: msg.images.length } : {}),
     text: msg.text.slice(0, 80),
   });
-  res.json({ ok: true, sessionId: chat.sessionId, cwd: chat.cwd });
+  res.json({ ok: true, provider, sessionId: chat.sessionId, cwd: chat.cwd });
 });
 
 /* --- 只回答已经存在的审批请求，不创建会话、不接收任何工具输入 --- */
@@ -493,18 +601,18 @@ async function pickFolder() {
     const script = `
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = '选择 Claude 的工作目录'
+$d.Description = '选择工作目录'
 $d.ShowNewFolderButton = $true
 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }
 `;
     return await runCapture('powershell', ['-NoProfile', '-STA', '-Command', script]);
   }
   if (process.platform === 'darwin') {
-    const p = await runCapture('osascript', ['-e', 'POSIX path of (choose folder with prompt "选择 Claude 的工作目录")']);
+    const p = await runCapture('osascript', ['-e', 'POSIX path of (choose folder with prompt "选择工作目录")']);
     return p ? p.replace(/\/+$/, '') : null;
   }
   // Linux：优先 zenity，其次 kdialog
-  return (await runCapture('zenity', ['--file-selection', '--directory', '--title=选择 Claude 的工作目录']))
+  return (await runCapture('zenity', ['--file-selection', '--directory', '--title=选择工作目录']))
     || (await runCapture('kdialog', ['--getexistingdirectory', process.env.HOME || '.']));
 }
 
@@ -532,24 +640,20 @@ async function doctor() {
   line('平台', `${process.platform} ${process.arch}`);
   line('Node', process.version);
 
-  const binExists = exists(CLAUDE_BIN);
-  line('claude 路径', CLAUDE_BIN + (binExists ? '' : CLAUDE_BIN === 'claude' ? '（走 PATH）' : '  ❌ 文件不存在'));
-
-  const ver = await probeVersion();
-  line('claude 版本', ver || '❌ 调用失败：未安装 / 不在 PATH / 没有执行权限');
-
-  line('Claude 配置', exists(CLAUDE_HOME) ? CLAUDE_HOME : `${CLAUDE_HOME}  ❌ 不存在（还没登录过 claude？）`);
+  const list = await probeProviders();
+  for (const p of list) {
+    line(p.name, p.bin + ' · ' + (p.version || '未检测到，请检查安装和执行权限'));
+  }
 
   let count = 0;
   try { count = scanSessions().length; } catch { /* ignore */ }
-  line('历史会话', exists(PROJECTS_DIR) ? `${count} 个（${PROJECTS_DIR}）` : `${PROJECTS_DIR}  ❌ 不存在`);
+  line('历史会话', count + ' 个');
+  if (exists(CLAUDE_HOME)) line('Claude 配置', CLAUDE_HOME);
 
   line('监听地址', `http://${HOST}:${PORT}`);
 
-  if (!ver) {
-    console.log('\n  ❌ 没检测到可用的 claude CLI。');
-    console.log('     · 先在终端跑一次 claude，确认它能正常回复；');
-    console.log('     · 仍然不行就用 --claude 指定绝对路径，或设置环境变量 CLAUDE_EXE。\n');
+  if (!list.some(p => p.version)) {
+    console.log('\n  ❌ 未检测到可用的 CLI。请安装并登录至少一个 CLI，可用 --claude、--codex 或 --agy 指定路径。\n');
     return false;
   }
   console.log('\n  ✅ 环境正常，运行 `npm start` 或双击启动脚本即可。\n');
@@ -561,6 +665,7 @@ let shutdownStarted = false;
 function shutdown() {
   if (shutdownStarted) return;
   shutdownStarted = true;
+  server.close();
   if (tunnel) tunnel.stop();
   // 等待子进程清理完成（SIGTERM→SIGKILL 上限 2.6s/chat），兜底 5s 全局上限
   shutdownAll().then(() => process.exit(0));
@@ -574,13 +679,13 @@ if (argv.doctor) {
   doctor().then((ok) => process.exit(ok ? 0 : 1));
 } else {
   server.listen(PORT, HOST, () => {
-    const url = `http://${HOST}:${PORT}`;
-    log(`claude: ${CLAUDE_BIN}${exists(CLAUDE_BIN) || CLAUDE_BIN === 'claude' ? '' : '  ⚠ 这个路径不存在'}`);
+    const url = `http://${HOST}:${server.address().port}`;
+    for (const [id, p] of Object.entries(providers)) log(id + ':', p.bin || '未检测到');
     log(`transcripts: ${PROJECTS_DIR}`);
     log(`ready → ${url}`);
     log(`token: ${TOKEN}（已自动拼进打开的 URL；也可 --token 或 CLAUDE_WEB_TOKEN 指定）`);
 
-    probeVersion(); // 提前预热，页面打开时 bootstrap 不用等
+    probeProviders(); // 提前预热，页面打开时 bootstrap 不用等
     watchTranscripts(); // 监听转录目录，终端里的 claude 有更新也推给页面
 
     if (argv.tunnel && argv.tunnel !== 'none') {

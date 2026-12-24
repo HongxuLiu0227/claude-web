@@ -306,6 +306,12 @@ function handleStreamEvent(e: Record<string, unknown>) {
   }
   if (e.type === 'content_block_stop') {
     const b = t.map.get(e.index as number);
+    const final = e.content_block as Record<string, unknown> | undefined;
+    if (b?.type === 'text' && typeof final?.text === 'string') b.text = final.text;
+    if (b?.type === 'thinking' && typeof final?.thinking === 'string') {
+      b.text = final.thinking;
+      markDirty(t, b);
+    }
     if (b) finalizeBlock(t, b);
     flushPush(t);
   }
@@ -347,6 +353,7 @@ function handleEvent(d: Record<string, unknown>) {
   if (d.type === 'system') {
     if (d.subtype === 'init') {
       if (typeof d.session_id === 'string') rememberSession(d.session_id);
+      if (typeof d.effort === 'string') setState({ activeEffort: d.effort });
       if (typeof d.model === 'string' && d.model !== getState().modelId) {
         setState({ modelId: d.model, contextWindow: 0 });
       }
@@ -410,7 +417,7 @@ export function connectChatSSE(force = false): Promise<void> {
         case 'state': {
           const busy = msg.status === 'running' || msg.status === 'starting';
           if (busy) activitySeq++;
-          if (firstState && busy) recoverWhenIdle = true;
+          if (firstState && (busy || (msg.sessionId && !st.sessionId))) recoverWhenIdle = true;
           if (typeof msg.sessionId === 'string') rememberSession(msg.sessionId);
           if (firstState && reconnecting) {
             const current = getState();
@@ -423,7 +430,14 @@ export function connectChatSSE(force = false): Promise<void> {
           if (recoverWhenIdle && !busy && (turn || getState().runningInfo)) finishTurn(null);
           const cwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : getState().cwd;
           const approvals = busy && Array.isArray(msg.approvals)
-            ? msg.approvals.map(item => ({ ...item, cwd })) : [];
+            ? msg.approvals.map(item => {
+              const declared = item.input?.cwd;
+              const command = item.toolName === 'Bash' || typeof item.input?.command === 'string';
+              return {
+                ...item, sessionCwd: cwd,
+                commandCwd: command ? (typeof declared === 'string' && declared.trim() ? declared : null) : undefined,
+              };
+            }) : [];
           const pendingChanged = !!approvals.length !== !!getState().approvals.length;
           setState({
             status: (msg.status as 'idle') || 'idle',
@@ -436,6 +450,9 @@ export function connectChatSSE(force = false): Promise<void> {
               ? (msg.permissionMode as string)
               : getState().mode,
             modelId: (msg.model as string) || getState().modelId,
+            // 空进程的初始广播不能清除历史记录中最后一轮的强度。
+            activeEffort: typeof msg.effort === 'string' && (msg.procAlive || msg.model || msg.effort)
+              ? msg.effort : getState().activeEffort,
             contextWindow: msg.model && msg.model !== getState().modelId ? 0 : getState().contextWindow,
           });
           if (pendingChanged) persist();
@@ -565,8 +582,17 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
     setHint(st.boot ? '服务端版本较旧，请更新并重启服务后刷新页面。' : '尚未取得服务端启动信息，请稍后重试。', true);
     return;
   }
-  if (st.mode === 'manual' && !st.boot.permissionModes.includes('manual')) {
-    setHint('当前服务端不支持人工审批，请更新服务端或重新选择权限模式。', true);
+  const cli = st.boot.providers?.find(p => p.id === st.provider);
+  if ((st.provider !== 'claude' && !cli) || (cli && !cli.version)) {
+    setHint('主机未检测到此 CLI，请运行 npm run doctor 检查安装后重启服务。', true);
+    return;
+  }
+  if (!(cli?.permissionModes ?? st.boot.permissionModes).includes(st.mode)) {
+    setHint('当前服务端不支持所选权限，请重新选择权限模式。', true);
+    return;
+  }
+  if (st.settings.effort && !st.boot.modelOptions) {
+    setHint('当前服务端不支持思考强度，请更新服务端或在设置中改回 CLI 默认。', true);
     return;
   }
 
@@ -580,11 +606,14 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
   };
   const body = JSON.stringify({
     chatId, pageId, requestId, deliveryEpoch, cwd, text,
+    provider: st.provider,
+    recordKey: st.recordKey,
     images: images.length ? images.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
     sessionId: sessionId || undefined,
     permissionMode: st.mode,
     model: st.settings.model,
-    extraArgs: st.settings.extra,
+    effort: st.boot.modelOptions ? st.settings.effort || '' : undefined,
+    extraArgs: st.provider === 'claude' ? st.settings.extra : undefined,
   });
   const limit = st.boot.maxMessageBytes ?? 32 * 1024 * 1024;
   if (body.length > limit || (body.length * 3 > limit && new Blob([body]).size > limit)) {
@@ -669,7 +698,7 @@ export async function closeProcess() {
     if (!stillCurrent()) return;
     if (turn) finishTurn(null);
     setState({ procAlive: false, status: 'idle', runningInfo: null });
-    setHint('已释放后台 claude 进程（保留对话记录，下次发消息自动恢复）');
+    setHint('已释放后台进程（保留对话记录，下次发消息自动恢复）');
   } catch (e) {
     if (stillCurrent()) setHint('释放进程失败：' + (e as Error).message, true);
   }

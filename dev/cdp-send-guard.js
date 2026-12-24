@@ -19,9 +19,7 @@ const os = require('os');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PORT_CDP = 9344;
-const PORT_SRV = 7796;
+const { openBrowser, serverUrl } = require('./cdp-fixture');
 const TOKEN = 'cdp-guard-token';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-cdp-guard-'));
 const MOCK_LOG = path.join(TMP, 'mock.jsonl');
@@ -47,51 +45,26 @@ const check = (name, ok, detail = '') => {
   }
   const srv = spawn(process.execPath, [
     path.join(ROOT, 'server', 'index.js'),
-    '--port', String(PORT_SRV), '--open', 'false', '--token', TOKEN,
+    '--host', '127.0.0.1', '--port', '0', '--open', 'false', '--token', TOKEN,
   ], {
     env: {
       ...process.env,
       HOME: TMP, USERPROFILE: TMP, // 审计、标题等数据也只写到测试目录
       CLAUDE_WEB_PASSWORD: 'retry-fixture',
       CLAUDE_EXE: path.join(ROOT, 'dev', 'mock-claude.js'),
+      CODEX_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
+      AGY_EXE: path.join(ROOT, 'dev', 'mock-agent.js'),
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude-home'),
       MOCK_LOG,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   srv.stderr.on('data', (d) => process.stderr.write('[srv] ' + d));
-  await sleep(1200);
-
-  const chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-first-run',
-    `--remote-debugging-port=${PORT_CDP}`, `--user-data-dir=${path.join(TMP, 'chrome')}`, 'about:blank',
-  ], { stdio: 'ignore' });
-
+  let browser;
   try {
-    let targets = null;
-    for (let i = 0; i < 40; i++) {
-      try {
-        const r = await fetch(`http://127.0.0.1:${PORT_CDP}/json/list`);
-        targets = await r.json();
-        if (targets.length) break;
-      } catch { /* not up */ }
-      await sleep(250);
-    }
-    const page = targets.find((t) => t.type === 'page') || targets[0];
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-
-    let id = 0;
-    const waiting = new Map();
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); }
-    };
-    const send_ = (method, params = {}) => new Promise((res, rej) => {
-      const i = ++id;
-      waiting.set(i, (m) => (m.error ? rej(new Error(method)) : res(m.result)));
-      ws.send(JSON.stringify({ id: i, method, params }));
-    });
+    const base = await serverUrl(srv);
+    browser = await openBrowser(TMP);
+    const { ws, send: send_ } = browser;
     await send_('Page.enable');
     await send_('Runtime.enable');
     await send_('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -162,11 +135,11 @@ const check = (name, ok, detail = '') => {
         }
       };
     ` });
-    await send_('Page.navigate', { url: `http://127.0.0.1:${PORT_SRV}/?token=${TOKEN}` });
+    await send_('Page.navigate', { url: `${base}/?token=${TOKEN}` });
     await waitFor('!!window.__cw?.useStore.getState().boot', '应用启动');
 
     await require('./session-flags-checks')({
-      evaluate, waitFor, check, click, send_, base: `http://127.0.0.1:${PORT_SRV}`, token: TOKEN,
+      evaluate, waitFor, check, click, send_, base, token: TOKEN,
     });
     await require('./export-browser-checks')({
       evaluate, waitFor, check, send_, appendHistory, project, tmp: TMP,
@@ -188,8 +161,12 @@ const check = (name, ok, detail = '') => {
 
     /* 新建对话（公共准备） */
     const newChat = async () => {
-      await click(`[...document.querySelectorAll('button')].find(x => x.title === '新建对话')`);
-      await sleep(400);
+      const previous = await evaluate('window.__cw.useStore.getState().chatId');
+      const create = `document.querySelector('aside button[title="新建对话"]')`;
+      await waitFor(create + '?.offsetWidth > 0 && !document.querySelector("[role=dialog]")', '桌面侧栏可用');
+      await click(create);
+      await waitFor(`!!document.querySelector('input[placeholder="/path/to/project"]')
+        && !document.querySelector('[role=dialog]').getAnimations().length`, '工作目录输入框可用');
       await evaluate(`(() => {
         const input = [...document.querySelectorAll('input')].find(x => x.placeholder === '/path/to/project');
         const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
@@ -198,7 +175,8 @@ const check = (name, ok, detail = '') => {
         return 'ok';
       })()`);
       await click(`[...document.querySelectorAll('button')].find(x => x.textContent.trim() === '开始')`);
-      await sleep(400);
+      await waitFor(`window.__cw.useStore.getState().chatId !== ${JSON.stringify(previous)}
+        && !document.querySelector('[role=dialog]')`, '新对话已就绪');
     };
 
     /* ================= T5：等待连接期间切换会话 → 不投送、原文存回原会话草稿、不污染当前会话 ================= */
@@ -323,7 +301,7 @@ const check = (name, ok, detail = '') => {
     /* T7：页面在生成中断开，独立观察连接等待同一轮的 result 和空闲状态 */
     await newChat();
     const chatId = await evaluate('window.__cw.useStore.getState().chatId');
-    const observer = new WebSocket(`ws://127.0.0.1:${PORT_SRV}/api/events?chatId=${encodeURIComponent(chatId)}&token=${TOKEN}`);
+    const observer = new WebSocket(`${base.replace(/^http/, 'ws')}/api/events?chatId=${encodeURIComponent(chatId)}&token=${TOKEN}`);
     let result, ended = false;
     observer.onmessage = ({ data }) => {
       const m = JSON.parse(data);
@@ -455,15 +433,21 @@ const check = (name, ok, detail = '') => {
 
     await require('./retry-checks')({
       evaluate, waitFor, check, click, newChat, openHistory, draftValue, mockMsgs, appendHistory, send_,
+      mockMode(text) {
+        const rows = fs.readFileSync(MOCK_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+        const pid = rows.find(r => r.event === 'msg' && r.text === text)?.pid;
+        const argv = rows.find(r => r.event === 'start' && r.pid === pid)?.argv || [];
+        return argv[argv.indexOf('--permission-mode') + 1];
+      },
     });
 
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');
     check('无 JS 异常', jsErrors.length === 0);
   } finally {
-    try { chrome.kill(); } catch { /* ignore */ }
+    await browser?.close();
     srv.kill();
     await sleep(300);
-    fs.rmSync(TMP, { recursive: true, force: true });
+    fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
   }
 
   const failed = results.filter((r) => !r).length;

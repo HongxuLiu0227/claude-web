@@ -68,7 +68,7 @@ function search({ term, favoritesOnly, offset, cancelled }) {
     if (Atomics.load(cancelled, 0)) return null;
     const { id, recordKey, conflict } = record;
     if (flags && !flags[recordKey]?.favorite) continue;
-    if (conflict || !/^[A-Za-z0-9_-]+$/.test(id)) { skipped++; continue; }
+    if (conflict) { skipped++; continue; }
     let data;
     try { data = project(record, cancelled); } catch { skipped++; continue; }
     if (!data) { skipped++; continue; }
@@ -79,7 +79,7 @@ function search({ term, favoritesOnly, offset, cancelled }) {
         if (!found) continue;
         if (offset > 0) { offset--; break; }
         if (hits.length >= PAGE_SIZE) return { hits, hasMore: true, skipped };
-        hits.push({ id, recordKey, cwd: data.cwd, title: titles[id] || data.title,
+        hits.push({ id, provider: record.provider, recordKey, cwd: data.cwd, title: titles[id] || data.title,
           index, role, ts, ...snippet(text, found) });
         break; // 同一消息中的多次匹配只返回一条
       }
