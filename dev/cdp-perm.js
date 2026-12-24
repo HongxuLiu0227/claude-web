@@ -171,7 +171,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log(`${isNewProc ? '✅' : '❌'} 第二条在新进程运行（配置变更触发重启）`);
     console.log(`${hasPlan ? '✅' : '❌'} 新进程实际 argv 含 --permission-mode plan`, argv2.join(' '));
 
-    /* 设置默认 plan，但把当前会话手动选为 bypass；新对话必须重新采用设置中的默认值。 */
+    /* 浏览器写满时，设置默认 plan 仍须覆盖已有的全自动默认值。 */
+    await evaluate(`localStorage.setItem('cw.settings', JSON.stringify({ defPerm: 'bypassPermissions' }));
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'cw.settings') throw new DOMException('存储已满', 'QuotaExceededError');
+        return write.call(this, key, value);
+      }; true`);
     await click(`[...document.querySelectorAll('button')].find(x => x.title.startsWith('设置（'))`);
     await sleep(300);
     await click(`document.querySelector('[role="dialog"] [role="combobox"]')`);
@@ -180,6 +186,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await waitForJs(`document.querySelector('[role="dialog"] [role="combobox"]').textContent.includes('只读规划') && !document.querySelector('[role="listbox"]')`, '默认权限选择完成');
     await click(`[...document.querySelectorAll('[role="dialog"] button')].find(x => x.textContent.trim() === '保存')`);
     await waitForJs(`window.__cw.useStore.getState().settings.defPerm === 'plan' && !document.querySelector('[role="dialog"]')`, '设置保存并关闭弹窗');
+    assert(await evaluate(`window.__cw.useStore.getState().hint.text.includes('仅在当前页面生效')
+      && JSON.parse(localStorage.getItem('cw.settings')).defPerm === 'bypassPermissions'`));
+    await evaluate('Storage.prototype.setItem = write; true');
     await click(`document.querySelector('header [role="combobox"]')`);
     await sleep(200);
     await click(`[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.trim() === '全自动')`);

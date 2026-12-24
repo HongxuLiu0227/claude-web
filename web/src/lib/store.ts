@@ -14,7 +14,8 @@ export const LS = {
   set(k: string, v: unknown) {
     try {
       localStorage.setItem('cw.' + k, JSON.stringify(v));
-    } catch { /* ignore */ }
+      return true;
+    } catch { return false; }
   },
 };
 
@@ -69,6 +70,8 @@ interface Store {
 }
 
 const defaultSettings: Settings = { model: '', effort: '', extra: '', defPerm: 'bypassPermissions' };
+// 仅保留写入失败的偏好，正常保存后仍能读取其他标签页的修改。
+const unsaved = new Map<string, Settings>();
 
 export const useStore = create<Store>(() => {
   const settings = settingsFor(null, 'claude');
@@ -116,17 +119,30 @@ export const setState = (p: Partial<Store>) => useStore.setState(p);
 export const getState = () => useStore.getState();
 
 // 远程初次连接不继承本地或老版本的自动放行偏好。
-export function settingsKey(boot: BootInfo | null, provider: Provider) {
-  const key = boot?.remoteCap && boot.permissionModes.includes('manual') ? 'remoteSettings' : 'settings';
+function settingsKey(boot: BootInfo | null, provider: Provider) {
+  const key = boot?.remoteCap ? 'remoteSettings' : 'settings';
   return provider === 'claude' ? key : key + '.' + provider;
+}
+
+export function saveSettings(boot: BootInfo | null, provider: Provider, value: Settings) {
+  const key = settingsKey(boot, provider);
+  const saved = LS.set(key, value);
+  if (saved) unsaved.delete(key);
+  else unsaved.set(key, value);
+  return saved;
+}
+
+function safeMode(modes: string[] = []) {
+  // 如果两者都不可用，发送前会要求用户重新选择。
+  return !modes.includes('manual') && modes.includes('plan') ? 'plan' : 'manual';
 }
 
 export function settingsFor(boot: BootInfo | null, provider: Provider): Settings {
   const key = settingsKey(boot, provider);
   const defaults = key === 'settings' ? defaultSettings : { ...defaultSettings, defPerm: 'manual' };
-  const saved = LS.get<Settings>(key, defaults);
+  const saved = unsaved.get(key) ?? LS.get<Settings>(key, defaults);
   const modes = boot?.providers?.find(p => p.id === provider)?.permissionModes ?? boot?.permissionModes;
-  const defPerm = saved?.defPerm && (!modes || modes.includes(saved.defPerm)) ? saved.defPerm : defaults.defPerm;
+  const defPerm = saved?.defPerm && (!modes || modes.includes(saved.defPerm)) ? saved.defPerm : safeMode(modes);
   return { ...defaults, ...saved, defPerm, extra: provider === 'claude' ? saved?.extra || '' : '' };
 }
 
@@ -137,12 +153,15 @@ export function applyBoot(boot: BootInfo) {
     ? s.provider : available?.[0]?.id ?? 'claude';
   const settings = settingsFor(boot, provider);
   const modes = boot.providers?.find(p => p.id === provider)?.permissionModes ?? boot.permissionModes;
-  // 首次加载的 WS 可能早于 bootstrap。重新登录则恢复默认，等新连接报告进程实际配置。
-  const keepMode = !s.boot && s.chatId && (s.procAlive || !boot.remoteCap) && modes.includes(s.mode);
+  // 会话切换会清除 modeUserSet。登录续期不应让默认权限或重连后的旧进程覆盖当前选择。
+  const sameChat = !!s.chatId && s.provider === provider;
+  const changedPolicy = s.boot && !!s.boot.remoteCap !== !!boot.remoteCap;
+  const fallback = sameChat && (changedPolicy || !modes.includes(s.mode));
+  const keepMode = sameChat && !fallback && (s.boot || s.procAlive || !boot.remoteCap);
   setState({
     boot, provider, settings,
-    mode: keepMode ? s.mode : settings.defPerm,
-    modeUserSet: false,
+    mode: fallback ? safeMode(modes) : keepMode ? s.mode : settings.defPerm,
+    modeUserSet: fallback || (keepMode && s.modeUserSet),
   });
 }
 

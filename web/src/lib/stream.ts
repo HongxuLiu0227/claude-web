@@ -430,7 +430,14 @@ export function connectChatSSE(force = false): Promise<void> {
           if (recoverWhenIdle && !busy && (turn || getState().runningInfo)) finishTurn(null);
           const cwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : getState().cwd;
           const approvals = busy && Array.isArray(msg.approvals)
-            ? msg.approvals.map(item => ({ ...item, cwd })) : [];
+            ? msg.approvals.map(item => {
+              const declared = item.input?.cwd;
+              const command = item.toolName === 'Bash' || typeof item.input?.command === 'string';
+              return {
+                ...item, sessionCwd: cwd,
+                commandCwd: command ? (typeof declared === 'string' && declared.trim() ? declared : null) : undefined,
+              };
+            }) : [];
           const pendingChanged = !!approvals.length !== !!getState().approvals.length;
           setState({
             status: (msg.status as 'idle') || 'idle',
@@ -580,8 +587,8 @@ async function submit(text: string, images: ImageAttachment[], retry?: SendIssue
     setHint('主机未检测到此 CLI，请运行 npm run doctor 检查安装后重启服务。', true);
     return;
   }
-  if (st.mode === 'manual' && !(cli?.permissionModes ?? st.boot.permissionModes).includes('manual')) {
-    setHint('当前服务端不支持人工审批，请更新服务端或重新选择权限模式。', true);
+  if (!(cli?.permissionModes ?? st.boot.permissionModes).includes(st.mode)) {
+    setHint('当前服务端不支持所选权限，请重新选择权限模式。', true);
     return;
   }
   if (st.settings.effort && !st.boot.modelOptions) {

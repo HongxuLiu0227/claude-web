@@ -348,3 +348,38 @@ test('Antigravity 兼容 session/load 回放和模型选项，不接受永久授
   assert.equal(approvals.size, 0);
   await assert.rejects(client.prompt({ text: '', images: [{}] }), /不支持图片/);
 });
+
+test('Antigravity 拒绝只有标题、位置或不完整参数的审批，完整操作仍可单次决定', async () => {
+  const notices = [], answers = [];
+  const approvals = createApprovals({ canPrompt: () => true, changed() {} });
+  const rpc = { initialize: () => ({}), call: () => ({ sessionId: 'sid' }) };
+  const ctx = { rpc, approvals, notice: text => notices.push(text), turn: createTurn('model', () => {}) };
+  const client = antigravity(ctx);
+  await client.open({ cwd: process.cwd() });
+  const ask = toolCall => client.request('session/request_permission', {
+    sessionId: 'sid', toolCall: { toolCallId: 'op', ...toolCall },
+    options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+  }, 1, v => { answers.push(v.outcome.optionId || v.outcome.outcome); return true; });
+  ask({ kind: 'execute', title: '执行' });
+  ask({ kind: 'execute', rawInput: {}, locations: [{ path: '/tmp' }] });
+  ask({ kind: 'execute', rawInput: { command: '  ', cwd: '/tmp' } });
+  ask({ kind: 'edit', rawInput: { file_path: 'test' } });
+  ask({ kind: 'edit', content: [{ type: 'diff', newText: 'new' }] });
+  client.notify('session/update', { sessionId: 'sid', update: {
+    sessionUpdate: 'tool_call', toolCallId: 'op', title: '执行',
+  } });
+  ask({});
+  assert.deepEqual(answers, Array(6).fill('cancelled'));
+  assert.equal(notices.length, 6);
+  assert.equal(approvals.size, 0);
+  ask({ kind: 'execute', rawInput: { command: 'echo preview' } });
+  const [command] = approvals.snapshot();
+  assert.equal(command.input.command, 'echo preview');
+  approvals.decide(command.id, 'allow');
+  assert.equal(approvals.decide(command.id, 'allow'), null);
+  ask({ kind: 'edit', content: [{ type: 'diff', path: 'test', oldText: 'a', newText: 'b' }] });
+  const [edit] = approvals.snapshot();
+  assert.equal(edit.input.content[0].newText, 'b');
+  approvals.decide(edit.id, 'deny');
+  assert.deepEqual(answers.slice(-2), ['yes', 'no']);
+});

@@ -67,6 +67,8 @@ function prompt(id, input) {
   if (!acp && turnId) notify('item/agentMessage/delta', { itemId: 'old', delta: '上一轮的迟到消息' });
   turnId = randomUUID();
   text = input.find(b => b.type === 'text')?.text || '图片';
+  const dirs = !acp && text.startsWith('目录审批');
+  const cwd = text.endsWith('未知') ? undefined : text.endsWith('子目录') ? require('node:path').join(process.cwd(), 'child') : process.cwd();
   if (text === '模拟失败') return send({ id, error: { code: -32000, message: '模拟 CLI 失败' } });
   if (acp) {
     update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '测试摘要' } });
@@ -75,9 +77,9 @@ function prompt(id, input) {
     respond(id, { turn: { id: turnId, status: 'inProgress' } });
     notify('turn/started', { turn: { id: turnId } });
     notify('item/completed', { item: { id: 'thought', type: 'reasoning', summary: ['测试摘要'] } });
-    notify('item/started', { item });
+    notify('item/started', { item: dirs ? { ...item, cwd } : item });
   }
-  if (text === '等待审批' || text === '等待停止') {
+  if (text === '等待审批' || text === '等待停止' || dirs) {
     send(acp ? {
       id: 'permission', method: 'session/request_permission',
       params: { sessionId: sid, toolCall: { toolCallId: 'tool', title: '执行', rawInput: command },
@@ -85,7 +87,7 @@ function prompt(id, input) {
           { optionId: 'no', kind: 'reject_once' }] },
     } : {
       id: 0, method: 'item/commandExecution/requestApproval',
-      params: { threadId: sid, turnId, itemId: 'tool', ...command },
+      params: { threadId: sid, turnId, itemId: 'tool', ...command, ...(dirs && { cwd: undefined }) },
     });
     return;
   }
@@ -97,7 +99,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   log(frame);
   const { id, method, params: p, result } = frame;
   if (!method) {
-    if (text === '等待审批') finish(result.decision || result.outcome.optionId);
+    if (text === '等待审批' || text.startsWith('目录审批')) finish(result.decision || result.outcome.optionId);
     return;
   }
   if (acp && frame.jsonrpc !== '2.0') throw new Error('expected ACP v1');

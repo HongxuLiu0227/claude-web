@@ -428,6 +428,12 @@ const check = (name, ok, detail = '') => {
 
     await require('./retry-checks')({
       evaluate, waitFor, check, click, newChat, openHistory, draftValue, mockMsgs, appendHistory, send_,
+      mockMode(text) {
+        const rows = fs.readFileSync(MOCK_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+        const pid = rows.find(r => r.event === 'msg' && r.text === text)?.pid;
+        const argv = rows.find(r => r.event === 'start' && r.pid === pid)?.argv || [];
+        return argv[argv.indexOf('--permission-mode') + 1];
+      },
     });
 
     console.log('JS 异常:', jsErrors.length ? jsErrors : '无');

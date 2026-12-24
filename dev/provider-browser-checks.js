@@ -159,4 +159,30 @@ module.exports = async function providerChecks({ send, evaluate, click, typeIn, 
   await submit('从终端继续');
   assert.equal(await evaluate(state + '.messages.length'), 4);
   console.log('✅ 网页可主动导入终端会话并在原会话继续');
+
+  const card = find('[data-approval-id]');
+  const deny = find('[data-approval-decision="deny"]');
+  const cwd = await evaluate(state + '.cwd');
+  for (const kind of ['子目录', '相同', '未知']) {
+    await evaluate(`window.__cw.send('目录审批${kind}')`);
+    await waitFor(card + '?.innerText.includes("命令目录")', '显示命令目录');
+    const approvalId = await evaluate(card + '.dataset.approvalId');
+    const expected = kind === '未知' ? 'CLI 未提供' : kind === '相同' ? cwd : require('node:path').join(cwd, 'child');
+    for (const width of [1440, 375]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: width === 375 });
+      if (width === 375) {
+        await evaluate('window.__cw.reconnect(true)');
+        await waitFor(card + '?.dataset.approvalId === ' + JSON.stringify(approvalId), '重连保留原审批');
+      }
+      const visible = await evaluate(card + '.innerText');
+      assert.ok(visible.includes(expected), visible);
+      assert.equal(visible.includes('会话目录'), kind !== '相同');
+      if (kind !== '相同') assert.ok(visible.includes(cwd));
+      assert.ok(await evaluate(card + '.scrollWidth <= ' + card + '.clientWidth + 1'));
+    }
+    await waitFor(deny + '?.disabled === false', '审批按钮可用');
+    await click(deny);
+    await waitFor(idle + ' && !' + card, '拒绝命令');
+  }
+  console.log('✅ 桌面和手机重连后区分命令与会话目录，缺失时明确标为未提供');
 };

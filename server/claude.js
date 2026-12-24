@@ -425,6 +425,7 @@ function spawnChat(chat) {
   });
   if (chat.provider !== 'claude') {
     proc.agent = createAgent({ chat, approvals: proc.approvals, write, fail,
+      notice: text => sseSend(chat, 'notice', { text }),
       emit: evt => { if (!proc._retired && chat.proc === proc) onEvent(chat, evt); },
     });
   }

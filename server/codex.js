@@ -83,7 +83,7 @@ function codex(ctx) {
     approvals.requestOnce(id, {
       toolUseId: p.itemId, description: p.reason,
       toolName: file ? '文件修改' : network ? '网络访问' : 'Bash',
-      input: file ? input : network ? { network, command } : { command, cwd: p.cwd || input?.cwd },
+      input: file ? input : { ...(network && { network }), command, cwd: p.cwd ?? input?.cwd },
     }, allow => respond({ decision: allow ? 'accept' : 'decline' }));
     return true;
   }

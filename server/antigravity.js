@@ -3,6 +3,30 @@
 const { configOption, antigravityVariant } = require('./model-options');
 const modes = { manual: 'default', acceptEdits: 'accept-edits', plan: 'plan' };
 
+const nonempty = value => typeof value === 'string' && !!value.trim();
+
+// 标题和位置本身不能证明会执行什么。只根据实际展示的参数核对命令或改动。
+function canPreview(kind, input) {
+  const command = input.command ?? input.CommandLine ?? input.commandLine ?? input.command_line;
+  if (kind === 'execute' || (kind !== 'edit' && command != null)) {
+    return nonempty(command) || (Array.isArray(command) && nonempty(command[0]) && command.every(s => typeof s === 'string'));
+  }
+  const diffs = Array.isArray(input.content) ? input.content.filter(c => c?.type === 'diff') : [];
+  if (kind === 'edit' || diffs.length) {
+    if (diffs.length) return diffs.every(d => nonempty(d.path) && typeof d.newText === 'string'
+      && d.oldText !== d.newText && (d.newText || nonempty(d.oldText)));
+    const target = input.file_path ?? input.path ?? input.TargetFile ?? input.AbsolutePath;
+    if (!nonempty(target)) return false;
+    return nonempty(input.diff) || nonempty(input.patch) || nonempty(input.content) || nonempty(input.CodeContent)
+      || (typeof input.old_string === 'string' && typeof input.new_string === 'string' && input.old_string !== input.new_string)
+      || (typeof input.TargetContent === 'string' && typeof input.ReplacementContent === 'string'
+        && input.TargetContent !== input.ReplacementContent);
+  }
+  return Object.entries(input).some(([key, value]) =>
+    !['description', 'title', 'name', 'kind', 'cwd'].includes(key)
+      && (nonempty(value) || (Array.isArray(value) && value.some(v => nonempty(v?.path) || nonempty(v?.content?.text)))));
+}
+
 async function configureModel(rpc, session, model, effort) {
   const { sessionId } = session;
   const config = key => configOption(session.configOptions, key);
@@ -47,6 +71,7 @@ function antigravity(ctx) {
   let imagesSupported;
   let part = 0;
   let previous;
+  const kinds = new Map();
 
   async function open({ cwd, model, effort, permissionMode }, resume) {
     const init = await rpc.initialize();
@@ -68,6 +93,7 @@ function antigravity(ctx) {
   async function prompt({ text, images }) {
     if (images.length && !imagesSupported) throw new Error('当前 agy 版本不支持图片，请更新后重试');
     previous = null;
+    kinds.clear();
     const prompt = images.map(img => ({ type: 'image', mimeType: img.mediaType, data: img.data }));
     if (text.trim()) prompt.push({ type: 'text', text });
     // ACP 在整轮结束时才应答。审批、流式输出和取消都在等待期间处理。
@@ -96,6 +122,7 @@ function antigravity(ctx) {
       case 'tool_call_update': {
         previous = null;
         const id = u.toolCallId;
+        if (u.kind) kinds.set(id, u.kind);
         const input = u.rawInput ?? turn.toolInput(id) ?? { description: u.title };
         turn.tool(id, u.name || u.title, input);
         if (u.status === 'completed' || u.status === 'failed') {
@@ -121,14 +148,16 @@ function antigravity(ctx) {
       return true;
     }
     const raw = call.rawInput ?? ctx.turn.toolInput(call.toolCallId);
-    if (!call.title && !call.locations?.length && !call.content?.length && !Object.keys(raw || {}).length) {
+    const kind = call.kind || kinds.get(call.toolCallId);
+    const input = { ...((raw && typeof raw === 'object') ? raw : { input: raw }),
+      ...(call.locations?.length && { locations: call.locations }), ...(call.content?.length && { content: call.content }) };
+    if (!canPreview(kind, input)) {
       answer(null);
+      ctx.notice?.('已拒绝 Antigravity 的审批请求，操作信息不足，无法核对命令或文件改动。');
       return true;
     }
     approvals.requestOnce(id, {
-      toolUseId: call.toolCallId, toolName: call.name || call.kind || 'Antigravity', description: call.title,
-      input: { ...((raw && typeof raw === 'object') ? raw : { input: raw }),
-        ...(call.locations?.length && { locations: call.locations }), ...(call.content?.length && { content: call.content }) },
+      toolUseId: call.toolCallId, toolName: call.name || kind || 'Antigravity', description: call.title, input,
     }, allow => answer(ctx.stopping ? null : allow ? yes : no));
     return true;
   }

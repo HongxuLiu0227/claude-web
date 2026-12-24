@@ -65,7 +65,8 @@ export type Status = 'idle' | 'starting' | 'running' | 'error';
 /** 只用于展示。提交决定时仅发审批编号，实际工具参数由服务端保管。 */
 export interface Approval {
   id: string;
-  cwd: string; // 与请求同一帧的进程工作目录
+  sessionCwd: string;
+  commandCwd?: string | null; // null 表示命令未声明目录，不用会话目录代填
   toolName: string;
   toolUseId?: string;
   description?: string;

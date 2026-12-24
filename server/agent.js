@@ -6,9 +6,9 @@ const { codex } = require('./codex');
 const { antigravity } = require('./antigravity');
 
 // 进程与一次初始化绑定。重启、停止和回收后，旧进程的异步回调不能再发起新一轮。
-function createAgent({ chat, approvals, write, emit, fail }) {
+function createAgent({ chat, approvals, write, emit, fail, notice }) {
   const rpc = createRpc(chat.provider === 'antigravity', write);
-  const ctx = { rpc, approvals, finish, turn: null, stopping: false };
+  const ctx = { rpc, approvals, finish, notice, turn: null, stopping: false };
   const client = chat.provider === 'codex' ? codex(ctx) : antigravity(ctx);
   let closed = false;
   let session;

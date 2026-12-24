@@ -2,7 +2,7 @@
  * 无 chatId 时默认权限立即生效；有 chatId 时由顶栏下拉控制、下条消息生效。 */
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
-import { getState, LS, setState, settingsKey, useStore, type Settings } from '@/lib/store';
+import { getState, saveSettings, setState, useStore, type Settings } from '@/lib/store';
 import { persist, setHint } from '@/lib/sessions';
 import { effortLabel, permissionLabel, providerLabel } from '@/lib/providers';
 import { ProviderIcon } from '@/components/ProviderIcon';
@@ -82,12 +82,12 @@ function SettingsForm({
   const save = () => {
     const next = { model: modelId, effort: invalidEffort ? '' : effort, extra: extra.trim(), defPerm };
     const st = getState();
-    LS.set(settingsKey(st.boot, provider), next);
+    const saved = saveSettings(st.boot, provider, next);
     // 还没有会话时，默认权限立即生效
     setState({ settings: next, mode: st.chatId ? st.mode : defPerm });
     setState({ settingsOpen: false });
     persist();
-    setHint('设置已保存');
+    setHint(saved ? '设置已保存' : '无法写入浏览器存储，设置仅在当前页面生效。刷新后请重新确认权限。', !saved);
   };
 
   return (
