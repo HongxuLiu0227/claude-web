@@ -22,6 +22,7 @@ if (args[0] === 'usage') {
 const acp = args[0] === 'acp';
 if (!acp && args[0] !== 'app-server') throw new Error('unexpected subcommand');
 const provider = acp ? 'antigravity' : 'codex';
+const separateTurns = process.env.MOCK_HISTORY === 'turns';
 const levels = ['low', 'high'];
 let model = 'mock-agy';
 let effort = 'low';
@@ -115,19 +116,38 @@ createInterface({ input: process.stdin }).on('line', line => {
     } : { userAgent: 'codex' });
     case 'initialized': return;
     case 'thread/list': return respond(id, { data: [
+      ...(separateTurns ? [{ id: 'moved', cwd: process.cwd(), updatedAt: 1700000000 }] : []),
       { id: 'terminal', cwd: process.cwd(), updatedAt: 1700000000, preview: '终端测试' },
       { id: 'foreign', cwd: '/other', updatedAt: 1700000000, preview: '其他项目' },
     ] });
-    case 'thread/read': return respond(id, { thread: { id: p.threadId, cwd: process.cwd(), turns: [{ items: [
+    case 'thread/read':
+      if (separateTurns) return respond(id, { thread: {
+        id: p.threadId, cwd: p.threadId === 'moved' ? require('node:path').dirname(process.cwd()) : process.cwd(),
+        turns: [
+          { items: [{ type: 'userMessage', startedAtMs: Date.parse('2026-01-01T00:00Z'),
+            content: [{ type: 'text', text: 'A' }, { type: 'text', text: '1' }] }] },
+          { items: [{ type: 'userMessage', startedAtMs: Date.parse('2026-01-01T00:01Z'),
+            content: [{ type: 'text', text: 'B' }] }, { type: 'agentMessage', text: '回复' }] },
+        ],
+      } });
+      return respond(id, { thread: { id: p.threadId, cwd: process.cwd(), turns: [{ items: [
       { type: 'userMessage', content: [{ type: 'text', text: '来自终端' }, { type: 'localImage', path: '/private/file' }] },
       { type: 'agentMessage', text: '终端回复' },
     ] }] } });
     case 'session/list': return respond(id, { sessions: [
+      ...(separateTurns ? [{ sessionId: 'moved', cwd: process.cwd() }] : []),
       { sessionId: 'terminal', cwd: process.cwd(), title: '终端测试', updatedAt: '2026-01-01T13:02:00Z' },
       { sessionId: 'foreign', cwd: '/other', title: '其他项目' },
     ] });
     case 'session/load':
       sid = p.sessionId;
+      if (separateTurns) {
+        for (const [messageId, text] of [['a', 'A'], ['a', '1'], ['b', 'B']]) {
+          update({ sessionUpdate: 'user_message_chunk', messageId, content: { type: 'text', text } });
+        }
+        update({ sessionUpdate: 'agent_message_chunk', messageId: 'c', content: { type: 'text', text: '回复' } });
+        return respond(id, { sessionId: sid, cwd: sid === 'moved' ? require('node:path').dirname(process.cwd()) : process.cwd() });
+      }
       update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '来自终端' } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '终端' } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '回复' } });

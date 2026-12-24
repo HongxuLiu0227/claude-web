@@ -14,7 +14,7 @@ const { antigravity } = require('../server/antigravity');
 const { createApprovals } = require('../server/approvals');
 const { createTurn } = require('../server/agent-turn');
 
-async function start(t) {
+async function start(t, overrides = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-agents-'));
   const cwd = path.join(home, '测试 项目');
   fs.mkdirSync(cwd);
@@ -25,6 +25,7 @@ async function start(t) {
     ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, 'claude'),
     CLAUDE_EXE: path.join(home, 'missing'), CODEX_EXE: mock, AGY_EXE: mock,
     AGENT_LOG: log, MOCK_NATIVE_ID: 'same-id', CLAUDE_WEB_PASSWORD: 'mock-password', CLAUDE_WEB_TOKEN: token,
+    ...overrides,
   };
   const server = spawn(process.execPath, [path.join(__dirname, '../server/index.js'),
     '--host', '127.0.0.1', '--port', '0', '--token', token, '--secure-remote', '--open', 'false'],
@@ -94,6 +95,30 @@ test('终端会话按项目导入，导入本身不会发送消息，重开不�
     assert.deepEqual(await api('cli/sessions', options), record);
     assert.equal((await api('session?id=' + record.id)).items.length, 4);
     await api('close', { chatId });
+  }
+});
+
+test('真实目录与链接导入相同历史，连续用户回合独立，分段仍合并，拒绝目录变化', async t => {
+  const { api, cwd, log } = await start(t, { MOCK_HISTORY: 'turns' });
+  const alias = path.join(path.dirname(cwd), 'alias');
+  fs.symlinkSync(cwd, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const other = path.join(cwd, 'other');
+  fs.mkdirSync(other);
+  for (const provider of ['codex', 'antigravity']) {
+    const list = (dir, sessionId, status) => api('cli/sessions', { cwd: dir, provider, sessionId }, status);
+    assert.deepEqual((await list(alias)).sessions, (await list(cwd)).sessions);
+    await list(alias, 'moved', 409);
+    const ref = await list(alias, 'terminal');
+    assert.deepEqual(await list(cwd, 'terminal'), ref);
+    await list(other, 'terminal', 409);
+    const { items } = await api('session?id=' + ref.id);
+    assert.deepEqual(items.map(m => m.blocks[0].text), [provider === 'codex' ? 'A\n1' : 'A1', 'B', '回复']);
+    if (provider === 'codex') {
+      assert.deepEqual(items.slice(0, 2).map(m => m.ts), ['2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z']);
+    }
+    const { markdown } = await api('session/export', ref);
+    assert.equal(markdown.match(/^## 你$/gm)?.length, 2);
+    assert.equal(log().filter(row => row.params?.cwd === alias).length, 0);
   }
 });
 
